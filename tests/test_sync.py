@@ -26,6 +26,7 @@ from cfdb.services import locks
 from cfdb.services import sync as sync_module
 from cfdb.services.sync import (
     SyncTask,
+    TaskStatus,
     _enrich_4dn_api_metadata,
     _enrich_4dn_collections,
     _load_dataset_async,
@@ -416,6 +417,24 @@ async def _completion(task):
         await asyncio.sleep(0)
 
 
+def _encode_stream_rewriting_lock(mocker, mock_db, fields: dict) -> None:
+    """Make ENCODE's experiment stream rewrite the sync lock as it runs.
+
+    The rewrite lands after the run's first heartbeat and before the next
+    DCC's, which is the window a per-DCC heartbeat has to cover.
+    """
+
+    async def rows():
+        await mock_db[locks.LOCKS_COLLECTION].update_one(
+            {"_id": locks.SYNC_LOCK_ID}, {"$set": fields}
+        )
+        yield _encode_metadata_row("ENCFF001AAA", "f.bed.gz")
+
+    mocker.patch.object(
+        encode_module, "fetch_encode_metadata", lambda deadline=None: rows()
+    )
+
+
 @pytest.fixture
 def sync_data_dir(monkeypatch, tmp_path):
     """Point the sync's download directory at a temporary path.
@@ -425,6 +444,165 @@ def sync_data_dir(monkeypatch, tmp_path):
     working tree, or fail under an exported path that does not exist.
     """
     monkeypatch.setattr(sync_module, "DATA_DIR", str(tmp_path))
+
+
+def _rewrite_lock_on_acquire(mocker, mock_db, fields: dict) -> None:
+    """Rewrite the sync lock as soon as start_sync has acquired it.
+
+    The rewrite lands before start_sync schedules its background task, so
+    the run observes it however the database client interleaves awaits.
+    """
+    acquire = locks.try_acquire_sync_lock
+
+    async def acquire_then_rewrite(task_id, dcc_names):
+        acquired = await acquire(task_id, dcc_names)
+        await mock_db[locks.LOCKS_COLLECTION].update_one(
+            {"_id": locks.SYNC_LOCK_ID}, {"$set": fields}
+        )
+        return acquired
+
+    mocker.patch.object(locks, "try_acquire_sync_lock", acquire_then_rewrite)
+
+
+@pytest.mark.asyncio
+async def test_start_sync_should_heartbeat_the_sync_lock_as_each_dcc_starts(
+    mock_db, mocker, monkeypatch, sync_data_dir
+):
+    """Test each DCC restarts the sync lock's stale clock.
+
+    Staleness counts from the last heartbeat, so a loader late in a long
+    run keeps the whole hour rather than what the earlier ones left.
+
+    Given:
+        A sync of ENCODE then HuBMAP, whose ENCODE stream rewinds the lock's
+        heartbeat an hour while it runs, with HuBMAP's dataset fetch
+        recording the lock's heartbeat when the loader reaches it.
+    When:
+        The sync runs to completion.
+    Then:
+        HuBMAP should see a heartbeat refreshed after the rewind.
+    """
+    # Arrange
+    monkeypatch.setenv("ENCODE_ANNOTATION_TYPES", "")
+    seen: dict = {}
+
+    async def fetch_datasets(**kwargs):
+        lock = await mock_db[locks.LOCKS_COLLECTION].find_one(
+            {"_id": locks.SYNC_LOCK_ID}
+        )
+        seen["heartbeat_at"] = lock["heartbeat_at"]
+        return {"ds-uuid-1": {"processing": "processed"}}
+
+    _patch_hubmap_fetches(mocker, _async_iter([_hubmap_file_doc()]))
+    mocker.patch.object(hubmap_module, "fetch_dataset_metadata_bulk", fetch_datasets)
+    rewound = datetime.utcnow() - timedelta(hours=1)
+    _encode_stream_rewriting_lock(mocker, mock_db, {"heartbeat_at": rewound})
+
+    # Act
+    task = await start_sync("t-heartbeat", ["encode", "hubmap"])
+    await asyncio.wait_for(_completion(task), timeout=10)
+
+    # Assert
+    assert seen["heartbeat_at"] > rewound + timedelta(minutes=59)
+
+
+@pytest.mark.asyncio
+async def test_start_sync_should_stop_before_the_next_dcc_when_the_lock_is_taken(
+    mock_db, mocker, monkeypatch, sync_data_dir
+):
+    """Test a lock taken over mid-run stops the run at the next DCC.
+
+    Given:
+        A sync of ENCODE then HuBMAP, whose lock is taken over by another
+        task while ENCODE's stream runs.
+    When:
+        The sync runs to completion.
+    Then:
+        It should fail naming the lost lock without reaching HuBMAP: no
+        dataset fetch and no HuBMAP document.
+    """
+    # Arrange
+    monkeypatch.setenv("ENCODE_ANNOTATION_TYPES", "")
+    _patch_hubmap_fetches(mocker, _async_iter([_hubmap_file_doc()]))
+    _encode_stream_rewriting_lock(mocker, mock_db, {"task_id": "t-second"})
+
+    # Act
+    task = await start_sync("t-first", ["encode", "hubmap"])
+    await asyncio.wait_for(_completion(task), timeout=10)
+
+    # Assert
+    assert task.status == TaskStatus.FAILED
+    assert "no longer holds the sync lock" in task.error
+    hubmap_module.fetch_dataset_metadata_bulk.assert_not_awaited()
+    assert not [d for d in mock_db.files.docs if d.get("submission") == "hubmap"]
+
+
+@pytest.mark.asyncio
+async def test_start_sync_should_load_the_dcc_when_its_heartbeat_write_fails(
+    mock_db, mocker, sync_data_dir
+):
+    """Test a failed heartbeat write costs only the refresh, not the DCC.
+
+    A missed heartbeat leaves the stale clock where it was, which the
+    deadline clamp already accounts for; letting the error escape the loop
+    would skip every remaining DCC and the data indexes.
+
+    Given:
+        A HuBMAP sync whose heartbeat write to the locks collection fails
+        with a database error, and a files stream with one loadable file.
+    When:
+        The sync runs to completion.
+    Then:
+        It should succeed and store the HuBMAP document.
+    """
+    # Arrange
+    locks_collection = mock_db[locks.LOCKS_COLLECTION]
+    real_update_one = locks_collection.update_one
+
+    async def update_one(query, update, **kwargs):
+        if "heartbeat_at" in update.get("$set", {}) and "upsert" not in kwargs:
+            raise RuntimeError("primary stepped down")
+        return await real_update_one(query, update, **kwargs)
+
+    mocker.patch.object(locks_collection, "update_one", update_one)
+    _patch_hubmap_fetches(mocker, _async_iter([_hubmap_file_doc()]))
+
+    # Act
+    task = await start_sync("t-blip", ["hubmap"])
+    await asyncio.wait_for(_completion(task), timeout=10)
+
+    # Assert
+    assert task.status == TaskStatus.COMPLETED
+    loaded = [d["local_id"] for d in mock_db.files.docs if d["submission"] == "hubmap"]
+    assert loaded == ["abc123"]
+
+
+@pytest.mark.asyncio
+async def test_start_sync_should_stop_when_another_task_took_the_lock(
+    mock_db, mocker, sync_data_dir
+):
+    """Test a run that lost its lock stops before loading anything more.
+
+    Given:
+        A HuBMAP sync whose lock is taken over by another task before the
+        run reaches its first DCC.
+    When:
+        The sync runs to completion.
+    Then:
+        It should fail naming the lost lock, and store no HuBMAP document.
+    """
+    # Arrange
+    _patch_hubmap_fetches(mocker, _async_iter([_hubmap_file_doc()]))
+    _rewrite_lock_on_acquire(mocker, mock_db, {"task_id": "t-second"})
+
+    # Act
+    task = await start_sync("t-first", ["hubmap"])
+    await asyncio.wait_for(_completion(task), timeout=10)
+
+    # Assert
+    assert task.status == TaskStatus.FAILED
+    assert "no longer holds the sync lock" in task.error
+    assert not [d for d in mock_db.files.docs if d.get("submission") == "hubmap"]
 
 
 @pytest.mark.asyncio
@@ -526,16 +704,23 @@ def _patch_hubmap_fetches(mocker, file_docs, dataset_metadata=None, file_counts=
     )
 
 
-async def _seed_sync_lock(mock_db, *, started_ago, task_id="t1"):
-    """Write an active sync lock started so long ago."""
+async def _seed_sync_lock(mock_db, *, started_ago, heartbeat_ago=None, task_id="t1"):
+    """Write an active sync lock started (and optionally heartbeated) so long ago.
+
+    Held by ``task_id``: the deadline clamp reads only the running task's own
+    lock, so a lock seeded for another task would leave the budget unclamped.
+    """
     fields = {
         "active": True,
         "task_id": task_id,
         "started_at": datetime.utcnow() - started_ago,
     }
+    if heartbeat_ago is not None:
+        fields["heartbeat_at"] = datetime.utcnow() - heartbeat_ago
     await mock_db[locks.LOCKS_COLLECTION].update_one(
         {"_id": locks.SYNC_LOCK_ID}, {"$set": fields}, upsert=True
     )
+
 
 def _recording_stream(opened: dict):
     """A fetch_file_metadata stand-in recording how it was opened."""
@@ -1222,6 +1407,80 @@ async def test_sync_hubmap_should_end_its_deadline_before_the_sync_lock_goes_sta
 
     # Assert
     assert before + 890 <= opened["deadline"] <= loop.time() + 900
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_count_the_lock_clock_from_its_heartbeat(
+    mock_db, mocker, monkeypatch
+):
+    """Test a recent heartbeat gives HuBMAP its whole budget.
+
+    The sync lock's stale clock restarts at each DCC's heartbeat, so a
+    loader late in a long run is not starved by the ones before it.
+
+    Given:
+        A sync lock started 58 minutes ago but heartbeated just now, and a
+        1800 s HuBMAP budget.
+    When:
+        sync_hubmap runs.
+    Then:
+        The file stream should be opened with the full 1800 s deadline.
+    """
+    # Arrange
+    monkeypatch.setenv("HUBMAP_SYNC_TIMEOUT_SECONDS", "1800")
+    await _seed_sync_lock(
+        mock_db, started_ago=timedelta(minutes=58), heartbeat_ago=timedelta(0)
+    )
+    opened: dict = {}
+    _patch_hubmap_fetches(mocker, _async_iter([]))
+    mocker.patch.object(hubmap_module, "fetch_file_metadata", _recording_stream(opened))
+    loop = asyncio.get_running_loop()
+
+    # Act
+    before = loop.time()
+    await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    assert before + 1790 <= opened["deadline"] <= loop.time() + 1800
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("holder", "active"), [("other", True), ("t1", False)], ids=["other", "released"]
+)
+async def test_sync_hubmap_should_clamp_only_to_its_own_active_lock(
+    mock_db, mocker, monkeypatch, holder, active
+):
+    """Test a lock the run does not hold says nothing about its budget.
+
+    A successor's lock, or this run's own released one, carries a clock
+    that is not this run's.
+
+    Given:
+        A 1800 s budget and a sync lock last alive 54 minutes ago, held by
+        another task or released by this one.
+    When:
+        sync_hubmap runs as task t1.
+    Then:
+        The file stream should be opened with the full 1800 s deadline.
+    """
+    # Arrange
+    monkeypatch.setenv("HUBMAP_SYNC_TIMEOUT_SECONDS", "1800")
+    await _seed_sync_lock(mock_db, started_ago=timedelta(minutes=54), task_id=holder)
+    await mock_db[locks.LOCKS_COLLECTION].update_one(
+        {"_id": locks.SYNC_LOCK_ID}, {"$set": {"active": active}}
+    )
+    opened: dict = {}
+    _patch_hubmap_fetches(mocker, _async_iter([]))
+    mocker.patch.object(hubmap_module, "fetch_file_metadata", _recording_stream(opened))
+    loop = asyncio.get_running_loop()
+
+    # Act
+    before = loop.time()
+    await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    assert before + 1790 <= opened["deadline"] <= loop.time() + 1800
 
 
 @pytest.mark.asyncio

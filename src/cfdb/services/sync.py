@@ -148,6 +148,21 @@ async def _sync_dccs(task: SyncTask) -> None:
     for dcc in task.dcc_names:
         task.current_dcc = dcc
         dcc_type = get_dcc_type(dcc)
+        # Each DCC starts the sync lock's stale clock afresh, so a loader
+        # late in a long run is not starved of the hour by the ones before.
+        # A run that has lost the lock stops here: another task is loading.
+        # Any other heartbeat failure costs only the refresh -- the DCC still
+        # runs, and _stale_safe_deadline clamps to the older heartbeat.
+        try:
+            await locks.heartbeat_sync_lock(task.id)
+        except locks.SyncLockLost:
+            raise
+        except Exception:
+            logger.warning(
+                "Could not heartbeat the sync lock before %s; continuing",
+                dcc.upper(),
+                exc_info=True,
+            )
 
         try:
             # Branch on DCC type
@@ -1062,25 +1077,26 @@ _STALE_MARGIN = timedelta(minutes=5)
 _MIN_STREAM_SECONDS = 300
 
 
-async def _stale_safe_deadline(budget_seconds: int) -> float:
+async def _stale_safe_deadline(budget_seconds: int, task_id: str) -> float:
     """Event-loop deadline for a sync's network work, clamped to the lock.
 
     ``budget_seconds`` from now, or the moment the sync lock would turn
-    stale less ``_STALE_MARGIN``, whichever comes first. The sync lock's
-    staleness is measured from its ``started_at``, set once for the whole
-    multi-DCC run, and DCCs run in sorted order -- so a loader late in a
-    long run can start with little of the hour left, and a budget counted
-    from its own start would let it outlive the lock and admit a second,
-    clearing sync. Clamping fails that loader's fetch instead, which its
-    deferred clear survives. With no sync lock held (a direct call), only
-    the budget applies.
+    stale less ``_STALE_MARGIN``, whichever comes first. Staleness counts
+    from the lock's last heartbeat, which ``_sync_dccs`` refreshes as each
+    DCC starts, so the clamp normally leaves the whole budget; it binds only
+    when the budget itself would outlive the lock, or when no heartbeat has
+    been recorded since a long run began. Only this task's own active lock
+    counts: a successor's fresh lock says nothing about how long this run
+    has. With no such lock (a direct call), only the budget applies.
     """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + budget_seconds
-    lock = await locks.get_current_sync_task()
-    started_at = (lock or {}).get("started_at")
-    if isinstance(started_at, datetime):
-        stale_at = started_at + locks.STALE_LOCK_THRESHOLD - _STALE_MARGIN
+    lock = await locks.get_sync_task(task_id)
+    if lock is not None and not lock.get("active"):
+        lock = None
+    alive_at = locks.sync_lock_alive_at(lock) if lock else None
+    if isinstance(alive_at, datetime):
+        stale_at = alive_at + locks.STALE_LOCK_THRESHOLD - _STALE_MARGIN
         remaining = (stale_at - datetime.utcnow()).total_seconds()
         deadline = min(deadline, loop.time() + remaining)
     return deadline
@@ -1164,9 +1180,9 @@ async def sync_hubmap(task: SyncTask) -> None:
     for that long. Only the clear, the DCC record upsert and the file
     stream run under the lock.
     Every fetch shares one deadline from ``sync_budget_seconds``, clamped so
-    it ends before the sync lock -- whose staleness counts from the start
-    of the whole multi-DCC run -- could turn stale and admit a second sync
-    (see ``_stale_safe_deadline``).
+    it ends before the sync lock -- whose staleness counts from its last
+    heartbeat, recorded as each DCC starts -- could turn stale and admit a
+    second sync (see ``_stale_safe_deadline``).
     The in-lock stream still holds the read surface for the minutes it
     takes; only a staged load would shorten that.
 
@@ -1224,7 +1240,7 @@ async def sync_hubmap(task: SyncTask) -> None:
     # One deadline for every network fetch this sync makes, resolved before
     # the first of them and clamped to the sync lock's stale threshold; see
     # ``_stale_safe_deadline``.
-    deadline = await _stale_safe_deadline(sync_budget_seconds())
+    deadline = await _stale_safe_deadline(sync_budget_seconds(), task.id)
 
     # Step 1: Prefetch the dataset-level context the files index does not
     # carry, outside the cutover lock. ~11.8k datasets held in memory -- small
