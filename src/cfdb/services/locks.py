@@ -5,6 +5,8 @@ import logging
 from datetime import datetime, timedelta
 from typing import Optional
 
+from pymongo.errors import DuplicateKeyError
+
 from cfdb import api
 
 logger = logging.getLogger(__name__)
@@ -44,34 +46,40 @@ async def try_acquire_sync_lock(task_id: str, dcc_names: list[str]) -> bool:
     stale_threshold = now - STALE_LOCK_THRESHOLD
 
     # Try to acquire lock atomically
-    # Only succeeds if no lock exists OR existing lock is stale
-    result = await api.db[LOCKS_COLLECTION].find_one_and_update(
-        {
-            "_id": SYNC_LOCK_ID,
-            "$or": [
-                {"active": False},
-                {"active": {"$exists": False}},
-                {"heartbeat_at": {"$lt": stale_threshold}},
-                {
-                    "heartbeat_at": {"$exists": False},
-                    "started_at": {"$lt": stale_threshold},
-                },
-            ],
-        },
-        {
-            "$set": {
-                "active": True,
-                "task_id": task_id,
-                "dcc_names": dcc_names,
-                "started_at": now,
-                "heartbeat_at": now,
-                "updated_at": now,
+    # Only succeeds if no lock exists OR existing lock is stale. When a live
+    # lock exists the filter matches nothing and the upsert tries to insert
+    # a second ``_id: "sync"``, which the server refuses: that refusal is
+    # the "held by another task" answer, not an error.
+    try:
+        result = await api.db[LOCKS_COLLECTION].find_one_and_update(
+            {
+                "_id": SYNC_LOCK_ID,
+                "$or": [
+                    {"active": False},
+                    {"active": {"$exists": False}},
+                    {"heartbeat_at": {"$lt": stale_threshold}},
+                    {
+                        "heartbeat_at": {"$exists": False},
+                        "started_at": {"$lt": stale_threshold},
+                    },
+                ],
             },
-            "$unset": {"completed_at": ""},
-        },
-        upsert=True,
-        return_document=True,
-    )
+            {
+                "$set": {
+                    "active": True,
+                    "task_id": task_id,
+                    "dcc_names": dcc_names,
+                    "started_at": now,
+                    "heartbeat_at": now,
+                    "updated_at": now,
+                },
+                "$unset": {"completed_at": ""},
+            },
+            upsert=True,
+            return_document=True,
+        )
+    except DuplicateKeyError:
+        result = None
 
     # Check if we got the lock (our task_id is set)
     if result and result.get("task_id") == task_id:

@@ -188,6 +188,45 @@ async def test_try_acquire_sync_lock_should_take_over_when_the_heartbeat_is_stal
 
 
 @pytest.mark.asyncio
+async def test_try_acquire_sync_lock_should_refuse_when_the_heartbeat_is_fresh(
+    mock_db,
+):
+    """Test a long-running sync that keeps heartbeating keeps its lock.
+
+    A start older than the threshold is not abandonment when the heartbeat
+    is fresh -- that is the property the heartbeat exists for. The live lock
+    makes the acquire's upsert collide on ``_id``, as on a real server, and
+    that collision is a refusal, not an error.
+
+    Given:
+        An active sync lock held by task "first", started two hours ago
+        and heartbeated a minute ago, on a collection with a unique _id.
+    When:
+        Task "second" tries to acquire the lock.
+    Then:
+        It should return False and leave the lock with task "first".
+    """
+    # Arrange
+    mock_db[locks.LOCKS_COLLECTION].register_index({"_id": 1}, unique=True)
+    now = datetime.utcnow()
+    await _seed_sync_lock(
+        mock_db,
+        active=True,
+        task_id="first",
+        started_at=now - timedelta(hours=2),
+        heartbeat_at=now - timedelta(minutes=1),
+    )
+
+    # Act
+    acquired = await locks.try_acquire_sync_lock("second", ["hubmap"])
+
+    # Assert
+    assert acquired is False
+    lock = await mock_db[locks.LOCKS_COLLECTION].find_one({"_id": locks.SYNC_LOCK_ID})
+    assert lock["task_id"] == "first"
+
+
+@pytest.mark.asyncio
 async def test_try_acquire_sync_lock_should_take_over_a_stale_lock_without_a_heartbeat(
     mock_db,
 ):
@@ -217,6 +256,38 @@ async def test_try_acquire_sync_lock_should_take_over_a_stale_lock_without_a_hea
     lock = await mock_db[locks.LOCKS_COLLECTION].find_one({"_id": locks.SYNC_LOCK_ID})
     assert acquired is True
     assert lock["task_id"] == "second"
+
+
+@pytest.mark.asyncio
+async def test_try_acquire_sync_lock_should_refuse_a_fresh_lock_without_a_heartbeat(
+    mock_db,
+):
+    """Test a recently started lock without a heartbeat is still held.
+
+    Given:
+        An active sync lock held by task "first" with no heartbeat_at,
+        started a minute ago, on a collection with a unique _id.
+    When:
+        Task "second" tries to acquire the lock.
+    Then:
+        It should return False and leave the lock with task "first".
+    """
+    # Arrange
+    mock_db[locks.LOCKS_COLLECTION].register_index({"_id": 1}, unique=True)
+    await _seed_sync_lock(
+        mock_db,
+        active=True,
+        task_id="first",
+        started_at=datetime.utcnow() - timedelta(minutes=1),
+    )
+
+    # Act
+    acquired = await locks.try_acquire_sync_lock("second", ["hubmap"])
+
+    # Assert
+    assert acquired is False
+    lock = await mock_db[locks.LOCKS_COLLECTION].find_one({"_id": locks.SYNC_LOCK_ID})
+    assert lock["task_id"] == "first"
 
 
 @pytest.mark.asyncio
