@@ -25,6 +25,7 @@ from cfdb.services.sync import (
     _stamp_4dn_file_accessions,
     _sync_dccs,
     _sync_encode,
+    start_sync,
 )
 from cfdb.indexes import data_index_specs
 from tests.conftest import FakeDB
@@ -381,6 +382,62 @@ class TestSyncDccsFailureIsolation:
 # ---------------------------------------------------------------------------
 # _prune_non_public_hubmap_raw_records
 # ---------------------------------------------------------------------------
+
+
+async def _completion(task):
+    """Wait until a background sync task has finished, success or failure."""
+    while task.completed_at is None:
+        await asyncio.sleep(0)
+
+
+@pytest.fixture
+def sync_data_dir(monkeypatch, tmp_path):
+    """Point the sync's download directory at a temporary path.
+
+    ``DATA_DIR`` is read from ``SYNC_DATA_DIR`` at import, so a test that
+    runs ``start_sync`` without this would create directories in the
+    working tree, or fail under an exported path that does not exist.
+    """
+    monkeypatch.setattr(sync_module, "DATA_DIR", str(tmp_path))
+
+
+@pytest.mark.asyncio
+async def test_start_sync_should_tally_only_the_encode_rows_it_stores(
+    mock_db, mocker, monkeypatch, caplog, sync_data_dir
+):
+    """Test ENCODE's distributions agree with the collection after a failure.
+
+    A phase that dies before its first batch commits now keeps its previous
+    slice and drops the buffered rows, so its tallies must drop them too.
+
+    Given:
+        An ENCODE experiment stream that yields one gzipped file and then
+        dies, with no annotation phases.
+    When:
+        An ENCODE sync runs to completion.
+    Then:
+        No ENCODE document should be stored and the compression distribution
+        should count nothing.
+    """
+    # Arrange
+    monkeypatch.setenv("ENCODE_ANNOTATION_TYPES", "")
+    mocker.patch.object(
+        encode_module,
+        "fetch_encode_metadata",
+        lambda deadline=None: _async_iter_then_raise(
+            [_encode_metadata_row("ENCFF001AAA", "f.bed.gz")], RuntimeError("died")
+        ),
+    )
+
+    # Act
+    with caplog.at_level(logging.INFO, logger="cfdb.services.sync"):
+        task = await start_sync("t-encode", ["encode"])
+        await asyncio.wait_for(_completion(task), timeout=10)
+
+    # Assert
+    assert not [d for d in mock_db.files.docs if d.get("submission") == "encode"]
+    assert "ENCODE compression_format distribution: {}" in caplog.text
+
 
 
 class TestPruneNonPublicHubmapRawRecords:
@@ -1899,7 +1956,14 @@ class TestSyncEncodeAnnotationPhases(_EncodeSyncTestBase):
         # the reported half of the accounting invariant.
         state = "incomplete" if any_failure else "complete"
         assert task.progress.startswith(f"ENCODE sync {state}: {committed} files")
-        assert committed == sum(count for count, _ in phase_specs)
+        # A phase that dies keeps its rows only once a full batch has
+        # committed and cleared its stale slice; dying sooner, it drops them
+        # so the previous slice is never replaced by a fragment.
+        assert committed == sum(
+            count
+            for count, fails in phase_specs
+            if not fails or count >= batch_size
+        )
 
     @pytest.mark.asyncio
     async def test__sync_encode_should_run_the_default_allowlist_when_unset(

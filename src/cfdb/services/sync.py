@@ -1077,7 +1077,12 @@ async def _ingest_rows(
 
     The row count is reported by mutating ``counts_by_phase`` rather than by
     returning, and a partial batch left buffered by a dead stream is flushed
-    in a ``finally``. Both exist for the same reason: a stream can die
+    in a ``finally`` -- but only once an earlier batch has cleared the stale
+    slice. Before that, flushing would itself clear the slice, so a stream
+    that died on its second page would replace the whole previous slice
+    with one page's rows; the buffered rows are dropped instead, and the
+    previous slice keeps being served. Both mechanisms exist for the same
+    reason: a stream can die
     *mid-flight* -- an ``asyncio.TimeoutError`` against the metadata budget
     is the known ENCODE failure mode -- and a return value is lost when it
     does. Reporting by return meant a failed phase contributed nothing to
@@ -1109,9 +1114,12 @@ async def _ingest_rows(
         stale_filter: Selects the slice of ``files`` this phase owns within
             the submission, deleted once replacement rows are in hand. An
             empty dict means the whole submission. See ``clear_stale_once``.
-        tally: Optional callable invoked with each document as it is
-            buffered, so a caller can maintain corpus-wide distributions
-            without this function knowing their shape.
+        tally: Optional callable invoked with each document once its batch
+            has committed, so a caller can maintain corpus-wide
+            distributions without this function knowing their shape. It
+            runs per committed batch rather than per row, so a stream that
+            dies -- and drops its buffered rows -- leaves the tallies in
+            agreement with the collection.
     """
     batch: list[dict] = []
     count = 0
@@ -1132,10 +1140,13 @@ async def _ingest_rows(
         nonlocal stale_cleared
         if stale_cleared:
             return
-        stale_cleared = True
         deleted = await api.db.files.delete_many(
             {"submission": submission, **stale_filter}
         )
+        # Set only once the delete has landed: the flush in the ``finally``
+        # below reads it as "the stale slice is gone", and a delete that
+        # raised must not let buffered rows land on top of the old slice.
+        stale_cleared = True
         logger.info(
             "%s %s: cleared %d stale files",
             submission.upper(),
@@ -1144,14 +1155,24 @@ async def _ingest_rows(
         )
 
     async def commit(pending: list[dict]) -> None:
-        """Send one batch, discounting it from the count if it does not land."""
+        """Send one batch, discounting it from the count if it does not land.
+
+        The stale clear runs inside the discount too: a delete that fails
+        at the first full batch means that batch never lands either, and
+        the buffer it came from is already detached, so nothing downstream
+        would discount it. The caller's tally sees the batch only once it
+        has landed.
+        """
         nonlocal count
-        await clear_stale_once()
         try:
+            await clear_stale_once()
             await api.db.files.insert_many(pending)
         except Exception:
             count -= len(pending)
             raise
+        if tally is not None:
+            for doc in pending:
+                tally(doc)
 
     try:
         # ``aclosing`` because the caller isolates phase failures with a
@@ -1166,9 +1187,6 @@ async def _ingest_rows(
                 doc = transform(row)
                 if doc is None:
                     continue
-
-                if tally is not None:
-                    tally(doc)
 
                 batch.append(doc)
                 count += 1
@@ -1212,9 +1230,14 @@ async def _ingest_rows(
     finally:
         # Only reachable with rows still buffered when the stream itself died
         # mid-flight -- the detach above guarantees they were never
-        # submitted. They are already counted in the tallies, and the DCC was
-        # cleared before the load, so discarding them would lose data for no
-        # gain.
+        # submitted. Once an earlier batch has cleared the stale slice, the
+        # slice is already this stream's partial load, and committing the
+        # buffered rows only completes more of it. Before that, committing
+        # them would clear the slice the deferred clear exists to protect, so
+        # they are dropped and uncounted, as on cancellation.
+        if batch and not stale_cleared:
+            count -= len(batch)
+            batch.clear()
         if batch:
             try:
                 await commit(batch)
