@@ -33,16 +33,25 @@ def _make_request(method: str = "GET"):
 def _make_dcc_doc() -> dict:
     return {
         "dcc_abbreviation": "HuBMAP",
-        "project_id_namespace": "tag:hubmapconsortium.org,2023:",
+        "project_id_namespace": "https://hubmapconsortium.org",
     }
 
 
+#: The assets URL the files-index loader writes for ``_make_file_doc``.
+HUBMAP_ASSETS_URL = (
+    "https://assets.hubmapconsortium.org/ds-uuid-1/"
+    "processed/secondary_analysis.h5ad"
+)
+
+
 def _make_file_doc(*, access_level: str = "public") -> dict:
+    """Build a HuBMAP file document in the shape the files-index loader writes."""
     return {
-        "id_namespace": "tag:hubmapconsortium.org,2023:",
+        "id_namespace": "https://hubmapconsortium.org",
         "local_id": "file-1",
-        "filename": "data.bam",
-        "access_url": "drs://drs.hubmapconsortium.org/abc",
+        "filename": "secondary_analysis.h5ad",
+        "size_in_bytes": 5529765,
+        "access_url": HUBMAP_ASSETS_URL,
         "data_access_level": access_level,
         "submission": "hubmap",
     }
@@ -65,47 +74,208 @@ def _fake_upstream(chunks=(), error=None):
     return stream
 
 
-class TestStreamFile:
-    @pytest.mark.asyncio
-    async def test_non_public_file_returns_403(self, mock_db, mocker):
-        """
-        GIVEN a HuBMAP file with data_access_level="consortium" in the database
-        WHEN stream_file is called for that file
-        THEN a 403 HTTPException is raised without any Search API calls
-        """
-        mocker.patch.object(locks, "wait_for_cutover", return_value=None)
+@pytest.mark.asyncio
+async def test_stream_file_should_raise_403_when_the_file_is_not_public(
+    mock_db, mocker
+):
+    """Test a non-public HuBMAP file is refused before any upstream call.
 
-        mock_db.dcc.docs = [_make_dcc_doc()]
-        mock_db.file.docs = [_make_file_doc(access_level="consortium")]
+    Given:
+        A HuBMAP document whose data_access_level is consortium.
+    When:
+        stream_file is called for it.
+    Then:
+        It should raise a 403 naming the access level.
+    """
+    # Arrange
+    mocker.patch.object(locks, "wait_for_cutover", return_value=None)
+    mock_db.dcc.docs = [_make_dcc_doc()]
+    mock_db.files.docs = [_make_file_doc(access_level="consortium")]
 
-        with pytest.raises(HTTPException) as exc_info:
-            await stream_file("hubmap", "file-1", _make_request(), range=None)
+    # Act
+    with pytest.raises(HTTPException) as exc_info:
+        await stream_file("hubmap", "file-1", _make_request(), range=None)
 
-        assert exc_info.value.status_code == 403
-        assert "consortium" in exc_info.value.detail
+    # Assert
+    assert exc_info.value.status_code == 403
+    assert "consortium" in exc_info.value.detail
 
-    @pytest.mark.asyncio
-    async def test_public_file_proceeds_past_access_check(self, mock_db, mocker):
-        """
-        GIVEN a public HuBMAP file in the database
-        WHEN stream_file is called
-        THEN the access check passes (no 403) and execution continues to DRS
-        """
-        mocker.patch.object(locks, "wait_for_cutover", return_value=None)
 
-        mock_db.dcc.docs = [_make_dcc_doc()]
-        mock_db.file.docs = [_make_file_doc(access_level="public")]
+@pytest.mark.asyncio
+async def test_stream_file_should_stream_a_hubmap_assets_url_directly(
+    mock_db, mocker
+):
+    """Test a public HuBMAP file streams from its assets URL.
 
-        # Let it fail at DRS resolution (proves it passed the access check)
-        mocker.patch.object(
-            drs, "fetch_drs_object", side_effect=Exception("DRS unavailable")
-        )
+    The loader stores an https assets URL rather than a drs:// URI, so
+    routing HuBMAP through DRS resolution answered 400 for every file.
 
-        with pytest.raises(HTTPException) as exc_info:
-            await stream_file("hubmap", "file-1", _make_request(), range=None)
+    Given:
+        A public HuBMAP h5ad document carrying an assets access_url, no
+        workflow subsystem, and an upstream serving two chunks.
+    When:
+        stream_file is called for it and the body is read.
+    Then:
+        It should answer 200 with the upstream bytes fetched from the
+        assets URL, and never consult DRS.
+    """
+    # Arrange
+    mocker.patch.object(locks, "wait_for_cutover", return_value=None)
+    mocker.patch.object(api, "processor_registry", None)
+    mock_db.dcc.docs = [_make_dcc_doc()]
+    mock_db.files.docs = [_make_file_doc()]
+    fetch_drs = mocker.patch.object(drs, "fetch_drs_object")
+    upstream = mocker.patch.object(
+        drs, "stream_from_url", side_effect=_fake_upstream([b"ab", b"cd"])
+    )
 
-        # Should fail at DRS, not at access control
-        assert exc_info.value.status_code != 403
+    # Act
+    response = await stream_file(
+        "hubmap", "file-1", _make_request(), range=None
+    )
+    body = b"".join([chunk async for chunk in response.body_iterator])
+
+    # Assert
+    assert response.status_code == 200
+    assert body == b"abcd"
+    assert upstream.call_args.args[0] == HUBMAP_ASSETS_URL
+    fetch_drs.assert_not_called()
+
+@pytest.mark.asyncio
+async def test_stream_file_should_stream_a_hubmap_assets_url_when_raw(
+    mock_db, mocker
+):
+    """Test a raw request for a processable HuBMAP file streams upstream.
+
+    Given:
+        A public HuBMAP BED document carrying an assets access_url, a
+        registered processor for it, a cache and an executor that fail if
+        consulted, and raw=True.
+    When:
+        stream_file is called for it and the body is read.
+    Then:
+        It should skip the workflow and stream the assets URL directly.
+    """
+    # Arrange
+
+    class _FailIfConsulted:
+        async def head(self, _key):
+            raise AssertionError("raw=true must not consult the cache")
+
+    class _FailIfDispatched:
+        async def ensure_workflow(self, _file_doc):
+            raise AssertionError("raw=true must not dispatch a workflow")
+
+    registry = ProcessorRegistry()
+    registry.register(TabixIntervalProcessor())
+    mocker.patch.object(locks, "wait_for_cutover", return_value=None)
+    mocker.patch.object(api, "processor_registry", registry)
+    mocker.patch.object(api, "cache", _FailIfConsulted())
+    mocker.patch.object(api, "executor", _FailIfDispatched())
+    bed_url = "https://assets.hubmapconsortium.org/ds-uuid-1/peaks.bed"
+    doc = _make_file_doc()
+    doc.update(
+        filename="peaks.bed",
+        access_url=bed_url,
+        file_format=get_file_format("bed"),
+        md5=FIXTURE_MD5,
+    )
+    mock_db.dcc.docs = [_make_dcc_doc()]
+    mock_db.files.docs = [doc]
+    fetch_drs = mocker.patch.object(drs, "fetch_drs_object")
+    upstream = mocker.patch.object(
+        drs, "stream_from_url", side_effect=_fake_upstream([b"chr1\t1\t2\n"])
+    )
+
+    # Act
+    response = await stream_file(
+        "hubmap", "file-1", _make_request(), range=None, raw=True
+    )
+    body = b"".join([chunk async for chunk in response.body_iterator])
+
+    # Assert
+    assert body == b"chr1\t1\t2\n"
+    assert upstream.call_args.args[0] == bed_url
+    fetch_drs.assert_not_called()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("upstream_error", "expected_status"),
+    [
+        (drs.DRSForbidden("upstream 403"), 403),
+        (drs.DRSNotFound("upstream 404"), 404),
+        (drs.DRSUpstreamError("upstream 500"), 502),
+        (drs.DRSTimeout("upstream timed out"), 504),
+    ],
+)
+async def test_stream_file_should_raise_the_upstream_status_before_streaming(
+    mock_db, mocker, upstream_error, expected_status
+):
+    """Test an upstream refusal becomes its status, not a cut-off 200.
+
+    Starlette sends the status line before it iterates a streaming
+    body, so an upstream error discovered inside the body could only
+    ever reach the client as a truncated download.
+
+    Given:
+        A public HuBMAP document whose assets URL answers with an
+        upstream error before its first byte.
+    When:
+        stream_file is called for it.
+    Then:
+        It should raise the mapped HTTP status instead of returning a
+        response.
+    """
+    # Arrange
+    mocker.patch.object(locks, "wait_for_cutover", return_value=None)
+    mocker.patch.object(api, "processor_registry", None)
+    mock_db.dcc.docs = [_make_dcc_doc()]
+    mock_db.files.docs = [_make_file_doc()]
+    mocker.patch.object(
+        drs, "stream_from_url", side_effect=_fake_upstream(error=upstream_error)
+    )
+
+    # Act
+    with pytest.raises(HTTPException) as exc_info:
+        await stream_file("hubmap", "file-1", _make_request(), range=None)
+
+    # Assert
+    assert exc_info.value.status_code == expected_status
+
+@pytest.mark.asyncio
+async def test_stream_file_should_raise_502_when_direct_url_disallowed(
+    mock_db, mocker
+):
+    """Test a direct URL outside the allowlist is refused up front.
+
+    The URL comes from the database, so it is untrusted; refusing it
+    before the response starts gives a clean status rather than a
+    stream that fails after its headers were sent.
+
+    Given:
+        A public HuBMAP document whose access_url names a host outside
+        the outbound allowlist.
+    When:
+        stream_file is called for it.
+    Then:
+        It should raise a 502 without opening an upstream request.
+    """
+    # Arrange
+    mocker.patch.object(locks, "wait_for_cutover", return_value=None)
+    mocker.patch.object(api, "processor_registry", None)
+    doc = _make_file_doc()
+    doc["access_url"] = "https://attacker.example/secondary_analysis.h5ad"
+    mock_db.dcc.docs = [_make_dcc_doc()]
+    mock_db.files.docs = [doc]
+    upstream = mocker.patch.object(drs, "stream_from_url")
+
+    # Act
+    with pytest.raises(HTTPException) as exc_info:
+        await stream_file("hubmap", "file-1", _make_request(), range=None)
+
+    # Assert
+    assert exc_info.value.status_code == 502
+    upstream.assert_not_called()
 
 
 def _make_4dn_drs_doc() -> dict:
@@ -205,6 +375,73 @@ async def test_stream_file_should_raise_404_when_the_drs_resolved_url_is_missing
     # Assert
     assert exc_info.value.status_code == 404
 
+
+@pytest.mark.asyncio
+async def test_stream_file_should_answer_head_without_contacting_upstream(
+    mock_db, mocker
+):
+    """Test HEAD on a direct URL is a metadata answer only.
+
+    Given:
+        A public HuBMAP document carrying an assets access_url and a size.
+    When:
+        stream_file is called for it with HEAD.
+    Then:
+        It should answer 200 with the stored size as Content-Length, and
+        never open the upstream.
+    """
+    # Arrange
+    mocker.patch.object(locks, "wait_for_cutover", return_value=None)
+    mocker.patch.object(api, "processor_registry", None)
+    mock_db.dcc.docs = [_make_dcc_doc()]
+    mock_db.files.docs = [_make_file_doc()]
+    upstream = mocker.patch.object(drs, "stream_from_url")
+
+    # Act
+    response = await stream_file(
+        "hubmap", "file-1", _make_request("HEAD"), range=None
+    )
+
+    # Assert
+    assert response.status_code == 200
+    assert response.headers["Content-Length"] == "5529765"
+    upstream.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_stream_file_should_raise_416_on_a_range_when_the_size_is_unknown(
+    mock_db, mocker
+):
+    """Test a Range request against an unknown size is refused with 416.
+
+    The HuBMAP loader stores the index's 32-bit size ceiling as an unknown
+    size, so such a file can be fetched whole but not range-read.
+
+    Given:
+        A public HuBMAP document with no size_in_bytes.
+    When:
+        stream_file is called for it with a Range header.
+    Then:
+        It should raise a 416 carrying Content-Range "bytes */*", without
+        opening the upstream.
+    """
+    # Arrange
+    mocker.patch.object(locks, "wait_for_cutover", return_value=None)
+    mocker.patch.object(api, "processor_registry", None)
+    doc = _make_file_doc()
+    doc["size_in_bytes"] = None
+    mock_db.dcc.docs = [_make_dcc_doc()]
+    mock_db.files.docs = [doc]
+    upstream = mocker.patch.object(drs, "stream_from_url")
+
+    # Act
+    with pytest.raises(HTTPException) as exc_info:
+        await stream_file("hubmap", "file-1", _make_request(), range="bytes=0-9")
+
+    # Assert
+    assert exc_info.value.status_code == 416
+    assert exc_info.value.headers["Content-Range"] == "bytes */*"
+    upstream.assert_not_called()
 
 
 class TestStreamFileWorkflowPath:
@@ -631,7 +868,7 @@ class TestStreamFileWorkflowPath:
         mocker.patch.object(api, "executor", object())
 
         mock_db.dcc.docs = [_make_dcc_doc()]
-        mock_db.file.docs = [_make_file_doc(access_level="protected")]
+        mock_db.files.docs = [_make_file_doc(access_level="protected")]
 
         # Act & assert
         with pytest.raises(HTTPException) as exc_info:
@@ -858,7 +1095,7 @@ class TestStreamFileStatus:
         # Arrange
         mocker.patch.object(locks, "wait_for_cutover", return_value=None)
         mock_db.dcc.docs = [_make_dcc_doc()]
-        mock_db.file.docs = [_make_file_doc(access_level="consortium")]
+        mock_db.files.docs = [_make_file_doc(access_level="consortium")]
 
         # Act & assert
         with pytest.raises(HTTPException) as exc_info:
@@ -1239,7 +1476,7 @@ class TestStreamFileMetadataReduction:
         mocker.patch.object(locks, "wait_for_cutover", return_value=None)
         mocker.patch.object(api, "processor_registry", None)
         mock_db.dcc.docs = [_make_dcc_doc()]
-        mock_db.file.docs = [_make_file_doc(access_level="consortium")]
+        mock_db.files.docs = [_make_file_doc(access_level="consortium")]
 
         # Act
         with (
