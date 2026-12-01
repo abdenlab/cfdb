@@ -166,11 +166,11 @@ def materialized_files_index_specs() -> list[IndexSpec]:
     duplicating ~49 keys in a second writer is what
     :func:`data_index_specs` exists to avoid.
 
-    It exists for the one path that never reaches the materializer at all:
-    ``_sync_encode`` writes ENCODE documents straight into ``files``, so on
-    a database where ENCODE is the only DCC synced, ``files`` would carry
-    no indexes whatsoever and every accession lookup would scan the whole
-    collection on a public endpoint. Ensuring just the accession keys there
+    It exists for the paths that never reach the materializer at all:
+    ``_sync_encode`` and ``sync_hubmap`` write their documents straight into
+    ``files``, so on a database where only those DCCs are synced, ``files``
+    would carry no indexes whatsoever and every accession lookup would scan
+    the whole collection on a public endpoint. Ensuring just the accession keys there
     costs nothing when the materializer has already created them: identical
     keys derive identical default names, so the create is a no-op.
 
@@ -189,8 +189,15 @@ def materialized_files_index_specs() -> list[IndexSpec]:
     the ENCODE ingest writes both and either may be filtered on. Repeating
     a key the materializer also creates costs nothing: identical keys derive
     identical default names, so the create is a no-op.
+
+    ``(submission, local_id)`` is the lookup every ``/data``, ``/index`` and
+    tileset request makes, and its ``submission`` prefix serves each REST-API
+    loader's stale clear. The materializer indexes neither, so without it a
+    database that never materialized 4DN scans the collection on every file
+    request.
     """
     return [
+        IndexSpec("files", [("submission", 1), ("local_id", 1)]),
         IndexSpec("files", [("accession_id", 1)]),
         IndexSpec("files", [("collections.accession_id", 1)]),
         IndexSpec("files", [("extra.encode.annotation_type", 1)]),

@@ -723,6 +723,7 @@ def test_materialized_files_index_specs_should_declare_exactly_these_keys():
 
     # Assert
     assert keys == {
+        (("submission", 1), ("local_id", 1)),
         (("accession_id", 1),),
         (("collections.accession_id", 1),),
         (("extra.encode.annotation_type", 1),),
