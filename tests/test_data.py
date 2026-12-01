@@ -48,6 +48,23 @@ def _make_file_doc(*, access_level: str = "public") -> dict:
     }
 
 
+def _fake_upstream(chunks=(), error=None):
+    """Stand in for ``drs.stream_from_url`` at the network boundary.
+
+    Yields ``chunks``, or raises ``error`` before the first byte -- which
+    is where the real stream raises an upstream 403/404/5xx, after
+    following redirects and reading the status.
+    """
+
+    async def stream(url, range_header=None):
+        if error is not None:
+            raise error
+        for chunk in chunks:
+            yield chunk
+
+    return stream
+
+
 class TestStreamFile:
     @pytest.mark.asyncio
     async def test_non_public_file_returns_403(self, mock_db, mocker):
@@ -89,6 +106,105 @@ class TestStreamFile:
 
         # Should fail at DRS, not at access control
         assert exc_info.value.status_code != 403
+
+
+def _make_4dn_drs_doc() -> dict:
+    """Build a 4DN file document whose access URL is a DRS URI."""
+    return {
+        "submission": "4dn",
+        "id_namespace": "tag:4dn.org,2015:",
+        "local_id": "4DNFI0000001",
+        "filename": "x.csv",
+        "size_in_bytes": 4,
+        "access_url": "drs://data.4dnucleome.org/4DNFI0000001",
+    }
+
+
+def _fake_drs_object() -> drs.DRSObject:
+    """A DRS object offering one HTTPS access method on an allowlisted host."""
+    return drs.DRSObject(
+        id="4DNFI0000001",
+        name="x.csv",
+        size=4,
+        access_methods=[
+            drs.DRSAccessMethod(
+                type="https",
+                access_url="https://4dn-open-data-public.s3.amazonaws.com/x.csv",
+            )
+        ],
+    )
+
+
+@pytest.mark.asyncio
+async def test_stream_file_should_stream_a_drs_resolved_https_url(mock_db, mocker):
+    """Test a 4DN DRS URI resolves to HTTPS and streams its bytes.
+
+    Given:
+        A 4DN document whose access_url is a DRS URI resolving to one
+        HTTPS access method, and an upstream serving two chunks.
+    When:
+        stream_file is called for it and the body is read.
+    Then:
+        It should answer 200 with the upstream bytes fetched from the
+        resolved URL.
+    """
+    # Arrange
+    mocker.patch.object(locks, "wait_for_cutover", return_value=None)
+    mocker.patch.object(api, "processor_registry", None)
+    mock_db.files.docs = [_make_4dn_drs_doc()]
+    mocker.patch.object(
+        drs, "fetch_drs_object", mocker.AsyncMock(return_value=_fake_drs_object())
+    )
+    upstream = mocker.patch.object(
+        drs, "stream_from_url", side_effect=_fake_upstream([b"ab", b"cd"])
+    )
+
+    # Act
+    response = await stream_file("4dn", "4DNFI0000001", _make_request(), range=None)
+    body = b"".join([chunk async for chunk in response.body_iterator])
+
+    # Assert
+    assert response.status_code == 200
+    assert body == b"abcd"
+    assert upstream.call_args.args[0] == (
+        "https://4dn-open-data-public.s3.amazonaws.com/x.csv"
+    )
+
+
+@pytest.mark.asyncio
+async def test_stream_file_should_raise_404_when_the_drs_resolved_url_is_missing(
+    mock_db, mocker
+):
+    """Test an upstream 404 behind a DRS URI becomes a 404, not a 502.
+
+    Given:
+        A 4DN document whose DRS URI resolves to an HTTPS URL that answers
+        404 before its first byte.
+    When:
+        stream_file is called for it.
+    Then:
+        It should raise a 404.
+    """
+    # Arrange
+    mocker.patch.object(locks, "wait_for_cutover", return_value=None)
+    mocker.patch.object(api, "processor_registry", None)
+    mock_db.files.docs = [_make_4dn_drs_doc()]
+    mocker.patch.object(
+        drs, "fetch_drs_object", mocker.AsyncMock(return_value=_fake_drs_object())
+    )
+    mocker.patch.object(
+        drs,
+        "stream_from_url",
+        side_effect=_fake_upstream(error=drs.DRSNotFound("upstream 404")),
+    )
+
+    # Act
+    with pytest.raises(HTTPException) as exc_info:
+        await stream_file("4dn", "4DNFI0000001", _make_request(), range=None)
+
+    # Assert
+    assert exc_info.value.status_code == 404
+
 
 
 class TestStreamFileWorkflowPath:
@@ -1091,6 +1207,7 @@ class TestStreamFileMetadataReduction:
         mocker.patch.object(locks, "wait_for_cutover", return_value=None)
         mocker.patch.object(api, "processor_registry", None)
         mock_db.file.docs = [_make_encode_file_doc()]
+        mocker.patch.object(drs, "stream_from_url", _fake_upstream([b"x"]))
 
         # Act
         with caplog.at_level(logging.INFO, logger="cfdb.api.routers.data"):
@@ -1209,6 +1326,7 @@ class TestStreamFileMetadataReduction:
         else:
             doc["filename"] = filename
         mock_db.file.docs = [doc]
+        mocker.patch.object(drs, "stream_from_url", _fake_upstream([b"x"]))
 
         # Act
         response = await stream_file(

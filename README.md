@@ -792,7 +792,7 @@ Stream file contents from DCCs via HTTPS.
 | 206 | Partial content (Range request) |
 | 400 | Invalid DCC, path-param shape, or Range header |
 | 403 | File requires authentication (consortium/protected access) or denied by upstream repository |
-| 404 | File not found, or HEAD probe of a not-yet-cached processed artifact (GET would dispatch) |
+| 404 | File not found, HEAD probe of a not-yet-cached processed artifact (GET would dispatch), or the file is missing upstream |
 | 416 | Range not satisfiable (out of bounds, or file size unknown so no range can be satisfied) |
 | 429 | Too many active preprocessing jobs — the active-workflow ceiling (`CFDB_WORKFLOW_MAX_ACTIVE`) is reached; `Retry-After` header set. Retry shortly. |
 | 501 | No supported access method — the record carries no access URL, or the file is reachable only by an unsupported transfer (e.g. Globus-only files) |
@@ -801,7 +801,7 @@ Stream file contents from DCCs via HTTPS.
 | 504 | Service timeout |
 
 ```bash
-# Check file availability
+# Fetch file metadata (HEAD never opens the file upstream, so a 200 does not prove it is reachable)
 curl -I http://localhost:8000/data/4dn/abc123
 
 # Download a file
@@ -830,12 +830,13 @@ Stream index files (e.g., `.px2`, `.bai`) associated with DCC data files.
 | 202 | Index not yet cached — workflow accepted. `Location: /jobs/{id}` and `Retry-After` headers point to the polling endpoint. Under load the job may sit `pending` in the durable queue before a worker picks it up; poll `/jobs/{id}` for progress. |
 | 206 | Partial content (Range request) |
 | 400 | Invalid DCC, path-param shape, or Range header |
-| 403 | File requires consortium/protected access (HuBMAP) |
-| 404 | File not found, format has no index (CSV/TSV/bigWig), or HEAD probe of a not-yet-cached index |
+| 403 | File requires consortium/protected access (HuBMAP), or the upstream host refused the sidecar |
+| 404 | File not found, format has no index (CSV/TSV/bigWig), HEAD probe of a not-yet-cached index, or the sidecar is missing upstream |
 | 416 | Range not satisfiable |
 | 429 | Too many active preprocessing jobs — the active-workflow ceiling (`CFDB_WORKFLOW_MAX_ACTIVE`) is reached; `Retry-After` header set. Retry shortly. |
 | 502 | Upstream service error or malformed sidecar |
 | 503 | Workflow subsystem disabled (set `SYNC_DATA_DIR`) for a processable format, or shutting down (`Retry-After`) |
+| 504 | Upstream timed out before sending the sidecar |
 
 ```bash
 # Download an index file

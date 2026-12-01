@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse, Response
+from starlette.requests import ClientDisconnect
 from starlette.responses import StreamingResponse
 
 from cfdb import api
@@ -15,7 +16,9 @@ from cfdb.api.routers.cache_stream import (
     probe_workflow_readiness,
     serve_workflow_artifact_or_dispatch,
     stream_cache_entry,
+    stream_upstream_url,
 )
+from cfdb.services import drs
 from cfdb.workflows.cache import LocalFsCache
 from cfdb.workflows.executor import (
     AdmissionRejected,
@@ -802,3 +805,165 @@ class TestProbeWorkflowReadiness:
         # Assert
         assert result is False
         assert executor.calls == []
+
+
+def _recording_upstream(chunks: list[bytes], *, raises: BaseException | None = None):
+    """A drs.stream_from_url stand-in that records whether it was closed.
+
+    Yields ``chunks`` (or raises ``raises`` before the first one) and sets
+    ``closed["value"]`` from its ``finally``, which runs on exhaustion and
+    on ``aclose()`` alike.
+    """
+    closed = {"value": False}
+
+    async def stream(url, range_header):
+        try:
+            if raises is not None:
+                raise raises
+            for chunk in chunks:
+                yield chunk
+        finally:
+            closed["value"] = True
+
+    return stream, closed
+
+
+async def _send_until(response, *, fail_on: str | None = None) -> list[dict]:
+    """Drive an ASGI response, recording messages; optionally fail one send."""
+    messages: list[dict] = []
+
+    async def receive():
+        await asyncio.sleep(3600)
+        return {"type": "http.disconnect"}  # pragma: no cover
+
+    async def send(message):
+        if message["type"] == fail_on:
+            raise OSError("client went away")
+        messages.append(message)
+
+    scope = {"type": "http", "asgi": {"spec_version": "2.4"}, "method": "GET"}
+    await response(scope, receive, send)
+    return messages
+
+
+@pytest.mark.asyncio
+async def test_stream_upstream_url_should_answer_an_empty_body_when_upstream_sends_none(
+    mocker,
+):
+    """Test an upstream with no bytes yields an empty 200, not an error.
+
+    Given:
+        An upstream stream that ends before its first chunk.
+    When:
+        stream_upstream_url builds and sends the response.
+    Then:
+        It should answer 200 with an empty body.
+    """
+    # Arrange
+    stream, _ = _recording_upstream([])
+    mocker.patch.object(drs, "stream_from_url", stream)
+
+    # Act
+    response = await stream_upstream_url(
+        "https://example.org/empty", None, "empty.txt", _Request(), None
+    )
+    messages = await _send_until(response)
+
+    # Assert
+    assert response.status_code == 200
+    body = b"".join(
+        m.get("body", b"") for m in messages if m["type"] == "http.response.body"
+    )
+    assert body == b""
+
+
+@pytest.mark.asyncio
+async def test_stream_upstream_url_should_raise_502_when_the_redirect_is_blocked(
+    mocker,
+):
+    """Test a redirect the allowlist refuses becomes a 502 before any byte.
+
+    Given:
+        An upstream stream that raises DRSRedirectBlocked before its first
+        chunk.
+    When:
+        stream_upstream_url opens it.
+    Then:
+        It should raise a 502 and close the upstream.
+    """
+    # Arrange
+    stream, closed = _recording_upstream(
+        [], raises=drs.DRSRedirectBlocked("redirect to a disallowed host")
+    )
+    mocker.patch.object(drs, "stream_from_url", stream)
+
+    # Act
+    with pytest.raises(HTTPException) as exc_info:
+        await stream_upstream_url(
+            "https://example.org/x", None, "x.bin", _Request(), None
+        )
+
+    # Assert
+    assert exc_info.value.status_code == 502
+    assert closed["value"] is True
+
+
+@pytest.mark.asyncio
+async def test_stream_upstream_url_should_propagate_a_non_drs_error_after_closing(
+    mocker,
+):
+    """Test an unexpected upstream error escapes unmapped, upstream closed.
+
+    Given:
+        An upstream stream that raises a non-DRS error before its first
+        chunk.
+    When:
+        stream_upstream_url opens it.
+    Then:
+        It should propagate that error and close the upstream.
+    """
+    # Arrange
+    stream, closed = _recording_upstream([], raises=KeyError("surprise"))
+    mocker.patch.object(drs, "stream_from_url", stream)
+
+    # Act
+    with pytest.raises(KeyError, match="surprise"):
+        await stream_upstream_url(
+            "https://example.org/x", None, "x.bin", _Request(), None
+        )
+
+    # Assert
+    assert closed["value"] is True
+
+
+@pytest.mark.asyncio
+async def test_stream_upstream_url_should_close_the_upstream_when_never_sent(
+    mocker,
+):
+    """Test the upstream closes even when sending fails before the body.
+
+    The upstream is already open, inside its HTTP session, when the
+    response is built; a client gone before the body starts would otherwise
+    leave that session to garbage collection.
+
+    Given:
+        An upstream stream with two chunks, and a client whose connection
+        fails as the status line is sent.
+    When:
+        stream_upstream_url's response is sent.
+    Then:
+        Sending should fail and the upstream should be closed.
+    """
+    # Arrange
+    stream, closed = _recording_upstream([b"first", b"second"])
+    mocker.patch.object(drs, "stream_from_url", stream)
+    response = await stream_upstream_url(
+        "https://example.org/x", None, "x.bin", _Request(), None
+    )
+
+    # Act
+    with pytest.raises(ClientDisconnect):
+        await _send_until(response, fail_on="http.response.start")
+
+    # Assert
+    assert closed["value"] is True
