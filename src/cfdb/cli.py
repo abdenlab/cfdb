@@ -66,11 +66,11 @@ def cli(): ...
 )
 def sync(dcc_names: tuple[str, ...], api_url: str, api_key: str):
     """
-    Trigger C2M2 datapackage sync via CFDB API.
+    Trigger a DCC metadata sync via the CFDB API.
 
-    If no DDC names are specified, all supported DCCs will be synced.
+    If no DCC names are specified, all supported DCCs will be synced.
 
-    DCC_NAMES: Zero or more DCC names (4dn, hubmap). If omitted, all DCCs are synced.
+    DCC_NAMES: Zero or more DCC names (4dn, encode, hubmap). If omitted, all DCCs are synced.
 
     Examples:
 
