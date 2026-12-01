@@ -1,9 +1,18 @@
-"""Tests for sync service pruning and enrichment changes."""
+"""Tests for the sync service: dispatch, per-DCC loaders, and enrichment.
+
+The older tests here drive the module's private per-DCC functions
+(``_sync_dccs``, ``_sync_encode``, ...) directly; that convention predates
+the test guide's rule against referencing private functions and is left as
+it is rather than rewritten in passing. New loaders do not extend it: the
+HuBMAP loader is public (``sync_hubmap``) and its tests are module-level
+functions that drive it through that public name.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime, timedelta
 
 import pytest
 from hypothesis import HealthCheck, given, settings
@@ -12,22 +21,22 @@ from hypothesis import strategies as st
 from cfdb import api
 from cfdb.services import encode as encode_module
 from cfdb.services import fourdn as fourdn_module
+from cfdb.services import hubmap as hubmap_module
+from cfdb.services import locks
 from cfdb.services import sync as sync_module
 from cfdb.services.sync import (
     SyncTask,
     _enrich_4dn_api_metadata,
     _enrich_4dn_collections,
-    _enrich_hubmap_collections_and_subjects,
-    _enrich_hubmap_files,
     _load_dataset_async,
-    _prune_non_public_hubmap_raw_records,
     _set_accession_ids,
     _stamp_4dn_file_accessions,
     _sync_dccs,
     _sync_encode,
     start_sync,
+    sync_hubmap,
 )
-from cfdb.indexes import data_index_specs
+from cfdb.indexes import data_index_specs, materialized_files_index_specs
 from tests.conftest import FakeDB
 
 
@@ -55,6 +64,24 @@ class _EncodeSyncTestBase:
     def no_annotation_phases(self, monkeypatch):
         """Turn the annotation phases off unless a test asks for them."""
         monkeypatch.setenv("ENCODE_ANNOTATION_TYPES", "")
+
+
+@pytest.fixture(autouse=True)
+def no_hubmap_overrides(monkeypatch):
+    """Clear the operator's HuBMAP variables so the tests see the defaults.
+
+    Each is documented for operators to export, and a developer shell
+    carrying production settings would otherwise turn the suite red: a
+    timeout below the walk floor refuses every sync, an empty allowlist
+    skips it, and a zero slice ratio admits what a test expects refused.
+    The fixture is function-scoped, so a test's own ``setenv`` wins.
+    """
+    for name in (
+        "HUBMAP_FILE_EXTENSIONS",
+        "HUBMAP_SYNC_TIMEOUT_SECONDS",
+        "HUBMAP_MIN_SLICE_RATIO",
+    ):
+        monkeypatch.delenv(name, raising=False)
 
 
 def _encode_metadata_row(accession: str, filename: str) -> dict:
@@ -216,6 +243,9 @@ class TestSyncDccsFailureIsolation:
         zip_sync = mocker.patch.object(
             sync_module, "_sync_c2m2_zip", mocker.AsyncMock()
         )
+        hubmap_sync = mocker.patch.object(
+            sync_module, "sync_hubmap", mocker.AsyncMock()
+        )
         mocker.patch.object(sync_module, "ensure_indexes", mocker.AsyncMock())
         mocker.patch.object(
             sync_module, "_log_accession_coverage", mocker.AsyncMock()
@@ -226,7 +256,8 @@ class TestSyncDccsFailureIsolation:
         with pytest.raises(RuntimeError, match="encode"):
             await _sync_dccs(task)
 
-        assert zip_sync.await_count == 2
+        assert zip_sync.await_count == 1
+        hubmap_sync.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test__sync_dccs_should_ensure_data_indexes_when_a_dcc_failed(
@@ -253,7 +284,7 @@ class TestSyncDccsFailureIsolation:
             "_sync_encode",
             mocker.AsyncMock(side_effect=RuntimeError("encode died")),
         )
-        mocker.patch.object(sync_module, "_sync_c2m2_zip", mocker.AsyncMock())
+        mocker.patch.object(sync_module, "sync_hubmap", mocker.AsyncMock())
         ensure_mock = mocker.patch.object(
             sync_module, "ensure_indexes", mocker.AsyncMock()
         )
@@ -290,7 +321,7 @@ class TestSyncDccsFailureIsolation:
             "_sync_encode",
             mocker.AsyncMock(side_effect=RuntimeError("encode died")),
         )
-        mocker.patch.object(sync_module, "_sync_c2m2_zip", mocker.AsyncMock())
+        mocker.patch.object(sync_module, "sync_hubmap", mocker.AsyncMock())
         mocker.patch.object(sync_module, "ensure_indexes", mocker.AsyncMock())
         coverage = mocker.patch.object(
             sync_module, "_log_accession_coverage", mocker.AsyncMock()
@@ -326,7 +357,7 @@ class TestSyncDccsFailureIsolation:
             sync_module, "_sync_encode", mocker.AsyncMock(side_effect=first)
         )
         mocker.patch.object(
-            sync_module, "_sync_c2m2_zip", mocker.AsyncMock(side_effect=second)
+            sync_module, "sync_hubmap", mocker.AsyncMock(side_effect=second)
         )
         mocker.patch.object(sync_module, "ensure_indexes", mocker.AsyncMock())
         mocker.patch.object(
@@ -366,8 +397,8 @@ class TestSyncDccsFailureIsolation:
             "_sync_encode",
             mocker.AsyncMock(side_effect=asyncio.CancelledError()),
         )
-        zip_sync = mocker.patch.object(
-            sync_module, "_sync_c2m2_zip", mocker.AsyncMock()
+        hubmap_sync = mocker.patch.object(
+            sync_module, "sync_hubmap", mocker.AsyncMock()
         )
         mocker.patch.object(sync_module, "ensure_indexes", mocker.AsyncMock())
         task = SyncTask(id="t1", dcc_names=["encode", "hubmap"])
@@ -376,12 +407,7 @@ class TestSyncDccsFailureIsolation:
         with pytest.raises(asyncio.CancelledError):
             await _sync_dccs(task)
 
-        zip_sync.assert_not_awaited()
-
-
-# ---------------------------------------------------------------------------
-# _prune_non_public_hubmap_raw_records
-# ---------------------------------------------------------------------------
+        hubmap_sync.assert_not_awaited()
 
 
 async def _completion(task):
@@ -439,251 +465,1505 @@ async def test_start_sync_should_tally_only_the_encode_rows_it_stores(
     assert "ENCODE compression_format distribution: {}" in caplog.text
 
 
-
-class TestPruneNonPublicHubmapRawRecords:
-    @pytest.mark.asyncio
-    async def test_mixed_public_and_non_public(self, mock_db):
-        """
-        GIVEN a dataset_metadata dict with one public and one non-public dataset,
-              and raw collection/file_in_collection/file records for both
-        WHEN _prune_non_public_hubmap_raw_records is called
-        THEN only the non-public records are deleted
-        """
-        dataset_metadata = {
-            "https://doi.org/public": {"data_access_level": "public"},
-            "https://doi.org/consortium": {"data_access_level": "consortium"},
-        }
-
-        mock_db.collection.docs = [
-            {"submission": "hubmap", "persistent_id": "https://doi.org/public", "id_namespace": "ns", "local_id": "pub-coll"},
-            {"submission": "hubmap", "persistent_id": "https://doi.org/consortium", "id_namespace": "ns", "local_id": "con-coll"},
-        ]
-        mock_db.file_in_collection.docs = [
-            {"collection_id_namespace": "ns", "collection_local_id": "pub-coll", "file_id_namespace": "ns", "file_local_id": "file-pub"},
-            {"collection_id_namespace": "ns", "collection_local_id": "con-coll", "file_id_namespace": "ns", "file_local_id": "file-con"},
-        ]
-        mock_db.file.docs = [
-            {"id_namespace": "ns", "local_id": "file-pub"},
-            {"id_namespace": "ns", "local_id": "file-con"},
-        ]
-
-        await _prune_non_public_hubmap_raw_records(dataset_metadata)
-
-        # Public file_in_collection link survives
-        assert len(mock_db.file_in_collection.docs) == 1
-        assert mock_db.file_in_collection.docs[0]["collection_local_id"] == "pub-coll"
-
-        # Orphaned non-public file is deleted; public file survives
-        assert len(mock_db.file.docs) == 1
-        assert mock_db.file.docs[0]["local_id"] == "file-pub"
-
-    @pytest.mark.asyncio
-    async def test_all_public(self, mock_db):
-        """
-        GIVEN all datasets are public
-        WHEN _prune_non_public_hubmap_raw_records is called
-        THEN no records are deleted
-        """
-        dataset_metadata = {
-            "https://doi.org/a": {"data_access_level": "public"},
-            "https://doi.org/b": {"data_access_level": "public"},
-        }
-
-        mock_db.file_in_collection.docs = [
-            {"collection_id_namespace": "ns", "collection_local_id": "c1", "file_id_namespace": "ns", "file_local_id": "f1"},
-        ]
-        mock_db.file.docs = [
-            {"id_namespace": "ns", "local_id": "f1"},
-        ]
-
-        await _prune_non_public_hubmap_raw_records(dataset_metadata)
-
-        assert len(mock_db.file_in_collection.docs) == 1
-        assert len(mock_db.file.docs) == 1
-
-    @pytest.mark.asyncio
-    async def test_all_non_public(self, mock_db):
-        """
-        GIVEN all datasets are non-public
-        WHEN _prune_non_public_hubmap_raw_records is called
-        THEN all matching records are deleted
-        """
-        dataset_metadata = {
-            "https://doi.org/a": {"data_access_level": "consortium"},
-            "https://doi.org/b": {"data_access_level": "protected"},
-        }
-
-        mock_db.collection.docs = [
-            {"submission": "hubmap", "persistent_id": "https://doi.org/a", "id_namespace": "ns", "local_id": "c1"},
-            {"submission": "hubmap", "persistent_id": "https://doi.org/b", "id_namespace": "ns", "local_id": "c2"},
-        ]
-        mock_db.file_in_collection.docs = [
-            {"collection_id_namespace": "ns", "collection_local_id": "c1", "file_id_namespace": "ns", "file_local_id": "f1"},
-            {"collection_id_namespace": "ns", "collection_local_id": "c2", "file_id_namespace": "ns", "file_local_id": "f2"},
-        ]
-        mock_db.file.docs = [
-            {"id_namespace": "ns", "local_id": "f1"},
-            {"id_namespace": "ns", "local_id": "f2"},
-        ]
-
-        await _prune_non_public_hubmap_raw_records(dataset_metadata)
-
-        assert len(mock_db.file_in_collection.docs) == 0
-        assert len(mock_db.file.docs) == 0
-
-    @pytest.mark.asyncio
-    async def test_file_linked_to_both_public_and_non_public(self, mock_db):
-        """
-        GIVEN a file is linked to both a public and a non-public collection
-        WHEN _prune_non_public_hubmap_raw_records is called
-        THEN the non-public link is removed but the file is preserved
-        """
-        dataset_metadata = {
-            "https://doi.org/public": {"data_access_level": "public"},
-            "https://doi.org/consortium": {"data_access_level": "consortium"},
-        }
-
-        mock_db.collection.docs = [
-            {"submission": "hubmap", "persistent_id": "https://doi.org/public", "id_namespace": "ns", "local_id": "pub-coll"},
-            {"submission": "hubmap", "persistent_id": "https://doi.org/consortium", "id_namespace": "ns", "local_id": "con-coll"},
-        ]
-        # shared-file belongs to both collections
-        mock_db.file_in_collection.docs = [
-            {"collection_id_namespace": "ns", "collection_local_id": "pub-coll", "file_id_namespace": "ns", "file_local_id": "shared-file"},
-            {"collection_id_namespace": "ns", "collection_local_id": "con-coll", "file_id_namespace": "ns", "file_local_id": "shared-file"},
-        ]
-        mock_db.file.docs = [
-            {"id_namespace": "ns", "local_id": "shared-file"},
-        ]
-
-        await _prune_non_public_hubmap_raw_records(dataset_metadata)
-
-        # Non-public link deleted, public link survives
-        assert len(mock_db.file_in_collection.docs) == 1
-        assert mock_db.file_in_collection.docs[0]["collection_local_id"] == "pub-coll"
-
-        # File is preserved because it still has a public link
-        assert len(mock_db.file.docs) == 1
-
-    @pytest.mark.asyncio
-    async def test_missing_access_level_treated_as_non_public(self, mock_db):
-        """
-        GIVEN a dataset with no data_access_level key
-        WHEN _prune_non_public_hubmap_raw_records is called
-        THEN it is treated as non-public and its records are pruned
-        """
-        dataset_metadata = {
-            "https://doi.org/unknown": {"dataset_type": "RNAseq"},
-        }
-
-        mock_db.collection.docs = [
-            {"submission": "hubmap", "persistent_id": "https://doi.org/unknown", "id_namespace": "ns", "local_id": "c1"},
-        ]
-        mock_db.file_in_collection.docs = [
-            {"collection_id_namespace": "ns", "collection_local_id": "c1", "file_id_namespace": "ns", "file_local_id": "f1"},
-        ]
-        mock_db.file.docs = [
-            {"id_namespace": "ns", "local_id": "f1"},
-        ]
-
-        await _prune_non_public_hubmap_raw_records(dataset_metadata)
-
-        assert len(mock_db.file_in_collection.docs) == 0
-        assert len(mock_db.file.docs) == 0
-
-    @pytest.mark.asyncio
-    async def test_file_matched_via_persistent_id_fallback(self, mock_db):
-        """
-        GIVEN a non-public dataset whose files carry the dataset DOI as their
-              own persistent_id, with no file_in_collection entry at all --
-              the shape HuBMAP's C2M2 export actually produces, since it
-              never populates file_in_collection and the materializer falls
-              back to matching file.persistent_id against
-              collection.persistent_id (materialize/src/main.rs)
-        WHEN _prune_non_public_hubmap_raw_records is called
-        THEN the file is deleted via the persistent_id fallback match, even
-             though the file_in_collection-based path finds nothing
-        """
-        dataset_metadata = {
-            "https://doi.org/protected": {"data_access_level": "protected"},
-        }
-
-        mock_db.collection.docs = [
-            {"submission": "hubmap", "persistent_id": "https://doi.org/protected", "id_namespace": "ns", "local_id": "prot-coll"},
-        ]
-        # No file_in_collection entries at all -- HuBMAP never populates this table.
-        mock_db.file.docs = [
-            {"submission": "hubmap", "id_namespace": "ns", "local_id": "f1", "persistent_id": "https://doi.org/protected"},
-        ]
-
-        await _prune_non_public_hubmap_raw_records(dataset_metadata)
-
-        assert len(mock_db.file.docs) == 0
-
-
 # ---------------------------------------------------------------------------
-# _enrich_hubmap_collections_and_subjects
+# sync_hubmap
 # ---------------------------------------------------------------------------
 
 
-class TestEnrichHubmapCollectionsAndSubjects:
-    @pytest.mark.asyncio
-    async def test_returns_dataset_metadata(self, mock_db, mocker):
-        """
-        GIVEN a mocked fetch_dataset_metadata_bulk returning sample data
-        WHEN _enrich_hubmap_collections_and_subjects is called
-        THEN it returns the dataset_metadata dict
-        """
-        sample = {
-            "https://doi.org/10.35079/HBM123": {
-                "data_access_level": "public",
-                "dataset_type": "RNAseq",
-            }
+def _hubmap_file_doc(**overrides) -> dict:
+    """Return a minimal but realistic HuBMAP files-index _source document."""
+    doc = {
+        "file_uuid": "abc123",
+        "rel_path": "processed/expr matrix/secondary_analysis.h5ad",
+        "file_extension": ".h5ad",
+        "size": 5529765,
+        "md5_checksum": "0b05f823fd4b3cc86204366c6f71eae9",
+        "sha256_checksum": (
+            "f51518c924f3bab02847b19594afced3bc908c9d8be7f58fe36941a5c966ce72"
+        ),
+        "data_access_level": "public",
+        "dataset_uuid": "ds-uuid-1",
+        "dataset_hubmap_id": "HBM339.XXWC.842",
+        "dataset_type": "RNAseq",
+        "dataset_status": "Published",
+        "analyte_class": "RNA",
+        "donors": [{"entity_type": "Donor", "uuid": "donor-1"}],
+        "organs": [{"code": "TH", "label": "Thymus", "uuid": "org-1"}],
+    }
+    doc.update(overrides)
+    return doc
+
+
+def _patch_hubmap_fetches(mocker, file_docs, dataset_metadata=None, file_counts=None):
+    """Point the network boundaries of sync_hubmap at fixed data.
+
+    The dataset map defaults to one processed entry for the fixture's
+    dataset: an empty map is refused by the sync, and only processed
+    datasets' files load, so a test wanting either has to say so. The
+    pre-lock file count defaults to one file of that dataset, which no
+    seeded slice of a handful of documents falls below the floor of.
+    """
+    mocker.patch.object(
+        hubmap_module,
+        "fetch_dataset_metadata_bulk",
+        mocker.AsyncMock(
+            return_value={"ds-uuid-1": {"processing": "processed"}}
+            if dataset_metadata is None
+            else dataset_metadata
+        ),
+    )
+    mocker.patch.object(
+        hubmap_module,
+        "count_files_by_dataset",
+        mocker.AsyncMock(
+            return_value={"ds-uuid-1": 1} if file_counts is None else file_counts
+        ),
+    )
+    mocker.patch.object(
+        hubmap_module,
+        "fetch_file_metadata",
+        lambda extensions, **kwargs: file_docs,
+    )
+
+
+async def _seed_sync_lock(mock_db, *, started_ago, task_id="t1"):
+    """Write an active sync lock started so long ago."""
+    fields = {
+        "active": True,
+        "task_id": task_id,
+        "started_at": datetime.utcnow() - started_ago,
+    }
+    await mock_db[locks.LOCKS_COLLECTION].update_one(
+        {"_id": locks.SYNC_LOCK_ID}, {"$set": fields}, upsert=True
+    )
+
+def _recording_stream(opened: dict):
+    """A fetch_file_metadata stand-in recording how it was opened."""
+
+    def open_stream(extensions, *, deadline=None, dataset_uuids=None):
+        opened["deadline"] = deadline
+        opened["dataset_uuids"] = dataset_uuids
+        return _async_iter([_hubmap_file_doc()])
+
+    return open_stream
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_keep_the_slice_when_the_allowlist_is_empty(
+    mock_db, mocker, monkeypatch
+):
+    """Test an empty allowlist is a no-op, not a purge.
+
+    An empty value arrives by accident routinely; draining an empty
+    stream would read as an authoritative empty result and delete the
+    whole HuBMAP slice.
+
+    Given:
+        A files collection holding a HuBMAP document and
+        HUBMAP_FILE_EXTENSIONS set to an empty value.
+    When:
+        sync_hubmap runs.
+    Then:
+        The HuBMAP document should remain and no upstream fetch should
+        be made.
+    """
+    # Arrange
+    monkeypatch.setenv("HUBMAP_FILE_EXTENSIONS", "")
+    mock_db.files.docs.append(
+        {"submission": "hubmap", "local_id": "previous-1"}
+    )
+    fetch_datasets = mocker.patch.object(
+        hubmap_module, "fetch_dataset_metadata_bulk", mocker.AsyncMock()
+    )
+
+    # Act
+    await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    assert mock_db.files.docs == [
+        {"submission": "hubmap", "local_id": "previous-1"}
+    ]
+    fetch_datasets.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_refuse_an_empty_dataset_map(
+    mock_db, mocker
+):
+    """Test an empty dataset index fails the sync before anything clears.
+
+    Loading against an empty map would write every file without its
+    dataset context or donor demographics and report success.
+
+    Given:
+        A files collection holding a HuBMAP document and a dataset fetch
+        that returns no datasets.
+    When:
+        sync_hubmap runs.
+    Then:
+        It should raise naming the empty index, and the HuBMAP document
+        should still be served.
+    """
+    # Arrange
+    mock_db.files.docs.append(
+        {"submission": "hubmap", "local_id": "previous-1"}
+    )
+    _patch_hubmap_fetches(
+        mocker, _async_iter([_hubmap_file_doc()]), dataset_metadata={}
+    )
+
+    # Act
+    with pytest.raises(RuntimeError, match="no datasets"):
+        await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    assert mock_db.files.docs == [
+        {"submission": "hubmap", "local_id": "previous-1"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_insert_fully_populated_documents(
+    mock_db, mocker
+):
+    """Test the single-pass load joins everything into one document.
+
+    HuBMAP writes the files collection directly with no post-load
+    enrichment, so this pipeline is the only writer of dataset context,
+    donor demographics, and anatomy for that DCC.
+
+    Given:
+        One files-index document whose dataset carries pipeline context,
+        donor demographics, and a mappable organ code.
+    When:
+        sync_hubmap runs the fetch-transform-insert pipeline.
+    Then:
+        The inserted document should carry the file fields, the joined
+        dataset and donor metadata, the UBERON anatomy term, and the
+        DCC record should be upserted.
+    """
+    # Arrange
+    dataset_metadata = {
+        "ds-uuid-1": {
+            "pipeline": "Salmon",
+            "processing": "processed",
+            "genome_assembly": "GRCh38",
+            "donor_uuid": "donor-1",
+            "donor_metadata": {
+                "sex": ["Female"],
+                "age_value": [67.0],
+                "medical_history": ["Diabetes"],
+            },
         }
-        mocker.patch(
-            "cfdb.services.hubmap.fetch_dataset_metadata_bulk",
-            return_value=sample,
+    }
+    _patch_hubmap_fetches(
+        mocker,
+        _async_iter([_hubmap_file_doc()]),
+        dataset_metadata=dataset_metadata,
+    )
+
+    # Act
+    await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    doc = next(d for d in mock_db.files.docs if d["submission"] == "hubmap")
+    assert doc["local_id"] == "abc123"
+    assert doc["accession_id"] is None
+    assert doc["filename"] == "secondary_analysis.h5ad"
+    assert doc["size_in_bytes"] == 5529765
+    assert isinstance(doc["size_in_bytes"], int)
+    assert doc["md5"] == "0b05f823fd4b3cc86204366c6f71eae9"
+    assert doc["sha256"].startswith("f51518c924f3")
+    assert doc["access_url"] == (
+        "https://assets.hubmapconsortium.org/ds-uuid-1/"
+        "processed/expr%20matrix/secondary_analysis.h5ad"
+    )
+    assert doc["status"] == "Published"
+    assert doc["data_access_level"] == "public"
+    assert doc["genome_assembly"] == "GRCh38"
+    assert doc["file_format"]["name"] == "HDF5"
+    assert doc["extra"]["hubmap"]["rel_path"] == (
+        "processed/expr matrix/secondary_analysis.h5ad"
+    )
+    collection = doc["collections"][0]
+    assert collection["local_id"] == "ds-uuid-1"
+    assert collection["name"] == "HBM339.XXWC.842"
+    assert collection["experiment_type"] == "RNAseq"
+    assert collection["analyte_class"] == "RNA"
+    assert collection["anatomy"] == [
+        {"id": "UBERON:0002370", "name": "thymus"}
+    ]
+    assert collection["extra"]["hubmap"]["pipeline"] == "Salmon"
+    assert collection["extra"]["hubmap"]["dataset_status"] == "Published"
+    subject = collection["subjects"][0]
+    assert subject["local_id"] == "donor-1"
+    assert subject["extra"]["hubmap"]["sex"] == "Female"
+    assert subject["extra"]["hubmap"]["age_value"] == 67.0
+    assert subject["extra"]["hubmap"]["medical_history"] == ["Diabetes"]
+    dcc_doc = next(
+        d for d in mock_db.dcc.docs if d["submission"] == "hubmap"
+    )
+    assert dcc_doc["dcc_abbreviation"] == "HuBMAP"
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_fetch_only_processed_datasets_files(
+    mock_db, mocker, caplog
+):
+    """Test the processed-only rule rides the files query, with skips counted.
+
+    Raw datasets' files are kept off the wire under the cutover lock; the
+    pre-lock count is what still reports them.
+
+    Given:
+        A processed and a raw dataset, a pre-lock count of one processed
+        file and five raw ones, and a file stream that records how it was
+        opened.
+    When:
+        sync_hubmap runs.
+    Then:
+        The stream should be opened for the processed dataset alone, and
+        the log should count the five raw files as skipped.
+    """
+    # Arrange
+    opened: dict = {}
+    _patch_hubmap_fetches(
+        mocker,
+        _async_iter([]),
+        dataset_metadata={
+            "ds-uuid-1": {"processing": "processed"},
+            "ds-raw": {"processing": "raw"},
+        },
+        file_counts={"ds-uuid-1": 1, "ds-raw": 5},
+    )
+    mocker.patch.object(hubmap_module, "fetch_file_metadata", _recording_stream(opened))
+
+    # Act
+    with caplog.at_level(logging.INFO, logger="cfdb.services.sync"):
+        await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    assert opened["dataset_uuids"] == ["ds-uuid-1"]
+    assert "skipped 5 files from datasets that are not processed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_load_only_files_from_processed_datasets(
+    mock_db, mocker, caplog
+):
+    """Test the sync stores processed datasets' files and reports the rest.
+
+    Raw acquisitions are left to the portal; the skip is policy rather
+    than an upstream fault, while a dataset missing from the dataset index
+    is a join failure and is warned about.
+
+    Given:
+        Three files: one from a processed dataset, one from a raw dataset,
+        and one whose dataset the dataset index lacks.
+    When:
+        sync_hubmap runs.
+    Then:
+        Only the processed dataset's file should be stored, and the log
+        should count one skipped raw file and warn about one unconfirmable
+        file.
+    """
+    # Arrange
+    dataset_metadata = {
+        "ds-uuid-1": {"processing": "processed"},
+        "ds-raw": {"processing": "raw"},
+    }
+    files = [
+        _hubmap_file_doc(file_uuid="kept"),
+        _hubmap_file_doc(file_uuid="raw", dataset_uuid="ds-raw"),
+        _hubmap_file_doc(file_uuid="orphan", dataset_uuid="ds-missing"),
+    ]
+    _patch_hubmap_fetches(
+        mocker, _async_iter(files), dataset_metadata=dataset_metadata
+    )
+
+    # Act
+    with caplog.at_level(logging.INFO, logger="cfdb.services.sync"):
+        await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    loaded = [d["local_id"] for d in mock_db.files.docs if d["submission"] == "hubmap"]
+    assert loaded == ["kept"]
+    assert "skipped 1 files from datasets that are not processed" in caplog.text
+    assert any(
+        r.levelno == logging.WARNING and "cannot be confirmed processed" in r.message
+        for r in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_warn_when_a_dataset_has_no_processing_state(
+    mock_db, mocker, caplog
+):
+    """Test a dataset with no processing state is skipped as drift, not policy.
+
+    Given:
+        A file whose dataset entry carries no processing value, beside a
+        file from a processed dataset.
+    When:
+        sync_hubmap runs.
+    Then:
+        Only the processed dataset's file should be stored, and a warning
+        should count the file skipped for its unrecognized state.
+    """
+    # Arrange
+    dataset_metadata = {
+        "ds-uuid-1": {"processing": "processed"},
+        "ds-drifted": {"pipeline": "Salmon"},
+    }
+    files = [
+        _hubmap_file_doc(file_uuid="kept"),
+        _hubmap_file_doc(file_uuid="drifted", dataset_uuid="ds-drifted"),
+    ]
+    _patch_hubmap_fetches(
+        mocker, _async_iter(files), dataset_metadata=dataset_metadata
+    )
+
+    # Act
+    with caplog.at_level(logging.INFO, logger="cfdb.services.sync"):
+        await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    loaded = [d["local_id"] for d in mock_db.files.docs if d["submission"] == "hubmap"]
+    assert loaded == ["kept"]
+    assert any(
+        r.levelno == logging.WARNING
+        and "skipped 1 files whose dataset carries no recognized processing state"
+        in r.message
+        for r in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_log_skip_reasons_when_nothing_loads(
+    mock_db, mocker, caplog
+):
+    """Test a refused load still explains where its files went.
+
+    The drift the unrecognized-processing warning exists for -- no dataset
+    reading processed -- is exactly what makes the stream yield nothing and
+    the load refuse.
+
+    Given:
+        A dataset with no processing state, a pre-lock count of one file in
+        it, and a stream that yields nothing.
+    When:
+        sync_hubmap runs.
+    Then:
+        It should raise, and still warn that one file's dataset carries no
+        recognized processing state.
+    """
+    # Arrange
+    _patch_hubmap_fetches(
+        mocker,
+        _async_iter([]),
+        dataset_metadata={"ds-uuid-1": {"pipeline": "Salmon"}},
+        file_counts={"ds-uuid-1": 1},
+    )
+
+    # Act & assert
+    with caplog.at_level(logging.WARNING, logger="cfdb.services.sync"):
+        with pytest.raises(RuntimeError, match="no rows survived"):
+            await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    assert "skipped 1 files whose dataset carries no recognized processing state" in (
+        caplog.text
+    )
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_refuse_a_load_far_smaller_than_the_slice(
+    mock_db, mocker
+):
+    """Test a partial upstream drift cannot shrink the slice unannounced.
+
+    Only an empty load is refused once the stream runs, so the expected
+    load is compared with the slice before the lock is taken.
+
+    Given:
+        Ten HuBMAP documents served and a pre-lock count of two loadable
+        files, below half the slice.
+    When:
+        sync_hubmap runs.
+    Then:
+        It should refuse before opening the stream and keep all ten.
+    """
+    # Arrange
+    previous = [
+        {"submission": "hubmap", "local_id": f"previous-{i}"} for i in range(10)
+    ]
+    mock_db.files.docs.extend(previous)
+    opened: dict = {}
+    _patch_hubmap_fetches(mocker, _async_iter([]), file_counts={"ds-uuid-1": 2})
+    mocker.patch.object(hubmap_module, "fetch_file_metadata", _recording_stream(opened))
+
+    # Act & assert
+    with pytest.raises(RuntimeError, match="refusing to replace the slice"):
+        await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    assert opened == {}
+    assert mock_db.files.docs == previous
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_log_skip_reasons_when_it_refuses_a_small_load(
+    mock_db, mocker, caplog
+):
+    """Test a slice-floor refusal still explains where the files went.
+
+    Given:
+        Ten HuBMAP documents served and a pre-lock count of two loadable
+        files plus seven from a raw dataset.
+    When:
+        sync_hubmap runs.
+    Then:
+        It should refuse and log the seven files skipped as unprocessed.
+    """
+    # Arrange
+    mock_db.files.docs.extend(
+        {"submission": "hubmap", "local_id": f"previous-{i}"} for i in range(10)
+    )
+    _patch_hubmap_fetches(
+        mocker,
+        _async_iter([]),
+        dataset_metadata={
+            "ds-uuid-1": {"processing": "processed"},
+            "ds-raw": {"processing": "raw"},
+        },
+        file_counts={"ds-uuid-1": 2, "ds-raw": 7},
+    )
+
+    # Act
+    with caplog.at_level(logging.INFO, logger="cfdb.services.sync"):
+        with pytest.raises(RuntimeError, match="refusing to replace the slice"):
+            await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    assert "skipped 7 files from datasets that are not processed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_load_an_index_at_exactly_the_floor(
+    mock_db, mocker
+):
+    """Test a load of exactly the floor's share is admitted.
+
+    Given:
+        Ten HuBMAP documents served and a pre-lock count of five loadable
+        files, exactly half the slice, at the default ratio.
+    When:
+        sync_hubmap runs.
+    Then:
+        The slice should be replaced by the file the stream delivers.
+    """
+    # Arrange
+    mock_db.files.docs.extend(
+        {"submission": "hubmap", "local_id": f"previous-{i}"} for i in range(10)
+    )
+    _patch_hubmap_fetches(
+        mocker, _async_iter([_hubmap_file_doc()]), file_counts={"ds-uuid-1": 5}
+    )
+
+    # Act
+    await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    loaded = [d["local_id"] for d in mock_db.files.docs if d["submission"] == "hubmap"]
+    assert loaded == ["abc123"]
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_load_a_small_index_when_the_floor_is_disabled(
+    mock_db, mocker, monkeypatch
+):
+    """Test an operator can accept a genuine large shrink upstream.
+
+    Given:
+        Ten HuBMAP documents served, a pre-lock count of one loadable file,
+        and HUBMAP_MIN_SLICE_RATIO set to 0.
+    When:
+        sync_hubmap runs.
+    Then:
+        The slice should be replaced by the one file the stream delivers.
+    """
+    # Arrange
+    monkeypatch.setenv("HUBMAP_MIN_SLICE_RATIO", "0")
+    mock_db.files.docs.extend(
+        {"submission": "hubmap", "local_id": f"previous-{i}"} for i in range(10)
+    )
+    _patch_hubmap_fetches(mocker, _async_iter([_hubmap_file_doc()]))
+
+    # Act
+    await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    loaded = [d["local_id"] for d in mock_db.files.docs if d["submission"] == "hubmap"]
+    assert loaded == ["abc123"]
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_prefetch_outside_the_cutover_lock(
+    mock_db, mocker
+):
+    """Test the network prefetch does not hold the read surface hostage.
+
+    The cutover lock blocks every API request, and the dataset
+    prefetch touches no database state, so running it under the lock
+    would only lengthen the outage.
+
+    Given:
+        A dataset fetch that records whether the cutover lock is active
+        when it runs.
+    When:
+        sync_hubmap runs.
+    Then:
+        The fetch should not observe an active cutover lock, while the
+        file stream that follows should.
+    """
+    # Arrange
+    observed: list[bool] = []
+
+    async def lock_active() -> bool:
+        lock = await mock_db[locks.LOCKS_COLLECTION].find_one(
+            {"_id": locks.CUTOVER_LOCK_ID}
         )
+        return bool(lock and lock.get("active"))
 
-        # Need at least an empty collection cursor to iterate
-        mock_db.collection.docs = []
-        mock_db.subject.docs = []
+    async def fetch_datasets(**kwargs):
+        observed.append(await lock_active())
+        return {"ds-uuid-1": {"processing": "processed"}}
 
-        result = await _enrich_hubmap_collections_and_subjects()
+    async def stream_files():
+        # The control: the stream runs under the lock, so a fake that
+        # never recorded the lock would fail here instead of passing
+        # vacuously above.
+        observed.append(await lock_active())
+        yield _hubmap_file_doc()
 
-        assert result is sample
+    _patch_hubmap_fetches(mocker, stream_files())
+    mocker.patch.object(
+        hubmap_module,
+        "fetch_dataset_metadata_bulk",
+        mocker.AsyncMock(side_effect=fetch_datasets),
+    )
+
+    # Act
+    await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    assert observed == [False, True]
 
 
-# ---------------------------------------------------------------------------
-# _enrich_hubmap_files
-# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_bound_the_file_stream_with_a_deadline(
+    mock_db, mocker, monkeypatch
+):
+    """Test the in-lock stream carries the configured budget.
+
+    The stream runs under the cutover lock, so an unbounded one could
+    outlive the sync lock's stale threshold and admit a second sync.
+
+    Given:
+        HUBMAP_SYNC_TIMEOUT_SECONDS set to 900 and a file stream that
+        records the deadline it was opened with.
+    When:
+        sync_hubmap runs.
+    Then:
+        The stream should be opened with a deadline about 900 seconds
+        ahead on the event-loop clock.
+    """
+    # Arrange
+    monkeypatch.setenv("HUBMAP_SYNC_TIMEOUT_SECONDS", "900")
+    opened: dict = {}
+
+    def open_stream(extensions, *, deadline=None, dataset_uuids=None):
+        opened["deadline"] = deadline
+        return _async_iter([_hubmap_file_doc()])
+
+    _patch_hubmap_fetches(mocker, _async_iter([]))
+    mocker.patch.object(hubmap_module, "fetch_file_metadata", open_stream)
+    loop = asyncio.get_running_loop()
+
+    # Act
+    before = loop.time()
+    await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    assert before + 899 <= opened["deadline"] <= loop.time() + 900
 
 
-class TestEnrichHubmapFiles:
-    @pytest.mark.asyncio
-    async def test_sets_public_access_level_on_all_hubmap_files(self, mock_db):
-        """
-        GIVEN materialized HuBMAP files in the files collection
-        WHEN _enrich_hubmap_files is called
-        THEN all HuBMAP files get data_access_level set to "public"
-        """
-        mock_db.files.docs = [
-            {"_id": "1", "submission": "hubmap", "filename": "a.bam", "collections": []},
-            {"_id": "2", "submission": "hubmap", "filename": "b.bam", "collections": []},
-            {"_id": "3", "submission": "4dn", "filename": "c.bam", "collections": []},
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_default_its_budget_to_thirty_minutes(
+    mock_db, mocker
+):
+    """Test the documented 1800 s budget applies when nothing is set.
+
+    The deadline clamp's reasoning -- a budget that fits inside the sync
+    lock's hour -- rests on this default as much as the docs do.
+
+    Given:
+        No HUBMAP_SYNC_TIMEOUT_SECONDS, and a file stream that records the
+        deadline it was opened with.
+    When:
+        sync_hubmap runs.
+    Then:
+        The stream should be opened with a deadline about 1800 seconds
+        ahead on the event-loop clock.
+    """
+    # Arrange
+    opened: dict = {}
+    _patch_hubmap_fetches(mocker, _async_iter([]))
+    mocker.patch.object(hubmap_module, "fetch_file_metadata", _recording_stream(opened))
+    loop = asyncio.get_running_loop()
+
+    # Act
+    before = loop.time()
+    await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    assert before + 1799 <= opened["deadline"] <= loop.time() + 1800
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_hold_every_fetch_to_one_deadline(mock_db, mocker):
+    """Test the prefetch and the count spend the stream's own deadline.
+
+    Given:
+        A sync with its network boundaries recorded.
+    When:
+        sync_hubmap runs.
+    Then:
+        The dataset prefetch and the pre-lock count should each receive
+        the deadline the file stream is opened with.
+    """
+    # Arrange
+    opened: dict = {}
+    _patch_hubmap_fetches(mocker, _async_iter([]))
+    mocker.patch.object(hubmap_module, "fetch_file_metadata", _recording_stream(opened))
+
+    # Act
+    await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    prefetch = hubmap_module.fetch_dataset_metadata_bulk.await_args.kwargs
+    count = hubmap_module.count_files_by_dataset.await_args.kwargs
+    assert prefetch["deadline"] == opened["deadline"]
+    assert count["deadline"] == opened["deadline"]
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_refuse_a_budget_below_the_walk_minimum(
+    mock_db, mocker, monkeypatch
+):
+    """Test a budget too small for the walk refuses rather than truncates.
+
+    The walk takes as long as it takes whatever the budget says, so a small
+    budget would otherwise start the stream, clear the slice at its first
+    batch, and expire partway through on every sync.
+
+    Given:
+        A files collection holding a HuBMAP document and
+        HUBMAP_SYNC_TIMEOUT_SECONDS set to 120, below the five-minute walk
+        minimum.
+    When:
+        sync_hubmap runs.
+    Then:
+        It should refuse before opening the stream, and the previous
+        HuBMAP document should still be served.
+    """
+    # Arrange
+    monkeypatch.setenv("HUBMAP_SYNC_TIMEOUT_SECONDS", "120")
+    mock_db.files.docs.append({"submission": "hubmap", "local_id": "previous-1"})
+    opened: dict = {}
+    _patch_hubmap_fetches(mocker, _async_iter([]))
+    mocker.patch.object(hubmap_module, "fetch_file_metadata", _recording_stream(opened))
+
+    # Act & assert
+    with pytest.raises(RuntimeError, match="refusing to start it"):
+        await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    assert "deadline" not in opened
+    assert mock_db.files.docs == [{"submission": "hubmap", "local_id": "previous-1"}]
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_end_its_deadline_before_the_sync_lock_goes_stale(
+    mock_db, mocker, monkeypatch
+):
+    """Test the budget is clamped to what is left of the sync lock.
+
+    A budget that would outlive the sync lock would let a second,
+    clearing sync be admitted while this one is still writing.
+
+    Given:
+        A sync lock last alive 40 minutes ago, a 1800 s HuBMAP budget, and
+        a file stream that records the deadline it was opened with.
+    When:
+        sync_hubmap runs.
+    Then:
+        The deadline should fall about 15 minutes out -- the hour, less the
+        40 minutes spent and a 5 minute margin -- not 30.
+    """
+    # Arrange
+    monkeypatch.setenv("HUBMAP_SYNC_TIMEOUT_SECONDS", "1800")
+    await _seed_sync_lock(mock_db, started_ago=timedelta(minutes=40))
+    opened: dict = {}
+    _patch_hubmap_fetches(mocker, _async_iter([]))
+    mocker.patch.object(hubmap_module, "fetch_file_metadata", _recording_stream(opened))
+    loop = asyncio.get_running_loop()
+
+    # Act
+    before = loop.time()
+    await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    assert before + 890 <= opened["deadline"] <= loop.time() + 900
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_refuse_to_start_the_stream_without_enough_deadline(
+    mock_db, mocker, monkeypatch
+):
+    """Test a nearly spent deadline is refused before anything is cleared.
+
+    The slice is cleared at the stream's first committed batch, so a
+    deadline expiring mid-walk would leave a truncated slice.
+
+    Given:
+        A files collection holding a HuBMAP document, and a sync lock last
+        alive 54 minutes ago -- leaving about a minute before the margin.
+    When:
+        sync_hubmap runs.
+    Then:
+        It should raise without opening the file stream, and the HuBMAP
+        document should still be served.
+    """
+    # Arrange
+    monkeypatch.setenv("HUBMAP_SYNC_TIMEOUT_SECONDS", "1800")
+    await _seed_sync_lock(mock_db, started_ago=timedelta(minutes=54))
+    mock_db.files.docs.append({"submission": "hubmap", "local_id": "previous-1"})
+    opened: dict = {}
+    _patch_hubmap_fetches(mocker, _async_iter([]))
+    mocker.patch.object(hubmap_module, "fetch_file_metadata", _recording_stream(opened))
+
+    # Act
+    with pytest.raises(RuntimeError, match="refusing to start it"):
+        await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    assert opened == {}
+    assert mock_db.files.docs == [{"submission": "hubmap", "local_id": "previous-1"}]
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_refuse_the_stream_when_the_count_spends_the_floor(
+    mock_db, mocker, monkeypatch
+):
+    """Test the walk floor is measured after the pre-lock count.
+
+    The count spends the same deadline as the walk, and against a slow
+    upstream it can spend minutes, so a floor checked before it would let
+    the walk start with less than it needs.
+
+    Given:
+        A files collection holding a HuBMAP document, a budget one second
+        above the walk floor, and a pre-lock count that advances the
+        event-loop clock two seconds.
+    When:
+        sync_hubmap runs.
+    Then:
+        It should raise without opening the file stream, and the HuBMAP
+        document should still be served.
+    """
+    # Arrange
+    monkeypatch.setenv("HUBMAP_SYNC_TIMEOUT_SECONDS", "301")
+    mock_db.files.docs.append({"submission": "hubmap", "local_id": "previous-1"})
+    opened: dict = {}
+    _patch_hubmap_fetches(mocker, _async_iter([]))
+    mocker.patch.object(hubmap_module, "fetch_file_metadata", _recording_stream(opened))
+
+    loop = asyncio.get_running_loop()
+    now = loop.time
+
+    async def slow_count(extensions, *, deadline=None):
+        monkeypatch.setattr(loop, "time", lambda: now() + 2)
+        return {"ds-uuid-1": 1}
+
+    mocker.patch.object(hubmap_module, "count_files_by_dataset", slow_count)
+
+    # Act
+    with pytest.raises(RuntimeError, match="refusing to start it"):
+        await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    assert opened == {}
+    assert mock_db.files.docs == [{"submission": "hubmap", "local_id": "previous-1"}]
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_replace_only_the_hubmap_slice(
+    mock_db, mocker
+):
+    """Test the stale clear is scoped to the submission being reloaded.
+
+    Given:
+        A files collection holding a stale HuBMAP document and a 4DN
+        document, and a stream delivering one replacement file.
+    When:
+        sync_hubmap runs.
+    Then:
+        The stale HuBMAP document should be gone, the replacement
+        present, and the 4DN document untouched.
+    """
+    # Arrange
+    mock_db.files.docs.extend(
+        [
+            {"submission": "hubmap", "local_id": "stale-1"},
+            {"submission": "4dn", "local_id": "keep-1"},
         ]
-        mock_db.collection.docs = []
+    )
+    _patch_hubmap_fetches(mocker, _async_iter([_hubmap_file_doc()]))
 
-        await _enrich_hubmap_files({})
+    # Act
+    await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
 
-        # HuBMAP files stamped as public
-        for doc in mock_db.files.docs:
-            if doc["submission"] == "hubmap":
-                assert doc["data_access_level"] == "public"
+    # Assert
+    ids = {(d["submission"], d["local_id"]) for d in mock_db.files.docs}
+    assert ("hubmap", "stale-1") not in ids
+    assert ("hubmap", "abc123") in ids
+    assert ("4dn", "keep-1") in ids
 
-        # Non-HuBMAP files untouched
-        non_hubmap = [d for d in mock_db.files.docs if d["submission"] == "4dn"]
-        assert "data_access_level" not in non_hubmap[0]
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_clear_the_raw_hubmap_c2m2_rows(mock_db, mocker):
+    """Test the raw C2M2 rows the retired loader wrote are removed.
+
+    Lookups fall back to the raw ``file`` collection when ``files`` misses,
+    so a stale C2M2 row left behind would keep answering for HuBMAP.
+
+    Given:
+        Raw ``file`` and ``collection`` rows for HuBMAP and for 4DN.
+    When:
+        sync_hubmap runs.
+    Then:
+        Only the 4DN rows should remain in those collections.
+    """
+    # Arrange
+    mock_db.file.docs = [
+        {"submission": "hubmap", "local_id": "raw-1"},
+        {"submission": "4dn", "local_id": "4dn-1"},
+    ]
+    mock_db.collection.docs = [
+        {"submission": "hubmap", "local_id": "raw-c"},
+        {"submission": "4dn", "local_id": "4dn-c"},
+    ]
+    _patch_hubmap_fetches(mocker, _async_iter([_hubmap_file_doc()]))
+
+    # Act
+    await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    assert mock_db.file.docs == [{"submission": "4dn", "local_id": "4dn-1"}]
+    assert mock_db.collection.docs == [{"submission": "4dn", "local_id": "4dn-c"}]
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_keep_previous_corpus_when_fetch_dies_early(
+    mock_db, mocker
+):
+    """Test a fetch that fails before delivering rows clears nothing.
+
+    The deferred stale clear exists for exactly this shape: an upstream
+    failure before the first row would otherwise empty the slice with
+    nothing to put back.
+
+    Given:
+        A files collection holding a HuBMAP document and a file stream
+        that raises before yielding anything.
+    When:
+        sync_hubmap runs.
+    Then:
+        The error should propagate and the previous HuBMAP document
+        should still be served.
+    """
+    # Arrange
+    mock_db.files.docs.append(
+        {"submission": "hubmap", "local_id": "previous-1"}
+    )
+    _patch_hubmap_fetches(
+        mocker, _async_raise(RuntimeError("files index down"))
+    )
+
+    # Act & assert
+    with pytest.raises(RuntimeError, match="files index down"):
+        await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    assert mock_db.files.docs == [
+        {"submission": "hubmap", "local_id": "previous-1"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_keep_previous_corpus_when_fetch_dies_before_a_batch(
+    mock_db, mocker
+):
+    """Test a fetch that dies before a full batch commits clears nothing.
+
+    A page of files is fewer than a batch once the processed-only rule
+    thins it, so a stream that dies on its second page has delivered rows
+    but committed none; flushing them on the way out would replace the
+    whole previous slice with that fragment.
+
+    Given:
+        A files collection holding a HuBMAP document and a file stream
+        that yields one loadable document and then raises.
+    When:
+        sync_hubmap runs.
+    Then:
+        The error should propagate, the previous HuBMAP document should
+        still be served, and the fragment should not be stored.
+    """
+    # Arrange
+    mock_db.files.docs.append(
+        {"submission": "hubmap", "local_id": "previous-1"}
+    )
+    _patch_hubmap_fetches(
+        mocker,
+        _async_iter_then_raise(
+            [_hubmap_file_doc()], RuntimeError("files index died on page 2")
+        ),
+    )
+
+    # Act & assert
+    with pytest.raises(RuntimeError, match="died on page 2"):
+        await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    hubmap_docs = [d for d in mock_db.files.docs if d.get("submission") == "hubmap"]
+    assert hubmap_docs == [{"submission": "hubmap", "local_id": "previous-1"}]
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_keep_the_slice_when_the_stream_yields_nothing(
+    mock_db, mocker
+):
+    """Test an empty upstream walk is refused rather than obeyed.
+
+    A mapping change on the index, or an allowlist matching nothing,
+    returns a well-formed empty page; obeying it would delete the
+    whole submission over what is almost certainly a fault.
+
+    Given:
+        A files collection holding a HuBMAP document and a file stream
+        that drains cleanly without yielding anything.
+    When:
+        sync_hubmap runs.
+    Then:
+        It should raise, and the HuBMAP document should still be
+        served.
+    """
+    # Arrange
+    mock_db.files.docs.append(
+        {"submission": "hubmap", "local_id": "previous-1"}
+    )
+    _patch_hubmap_fetches(mocker, _async_iter([]))
+
+    # Act
+    with pytest.raises(RuntimeError, match="no rows survived"):
+        await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    assert mock_db.files.docs == [
+        {"submission": "hubmap", "local_id": "previous-1"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_keep_the_slice_when_the_stale_delete_fails(
+    mock_db, mocker
+):
+    """Test a failed stale delete never lets the new rows land on the old slice.
+
+    Given:
+        A HuBMAP document served, a stream of one loadable file, and a
+        files collection whose delete raises.
+    When:
+        sync_hubmap runs.
+    Then:
+        The delete's error should propagate and the slice should hold only
+        the previous document.
+    """
+    # Arrange
+    mock_db.files.docs.append({"submission": "hubmap", "local_id": "previous-1"})
+    mocker.patch.object(
+        mock_db.files,
+        "delete_many",
+        mocker.AsyncMock(side_effect=RuntimeError("primary stepped down")),
+    )
+    _patch_hubmap_fetches(mocker, _async_iter([_hubmap_file_doc()]))
+
+    # Act & assert
+    with pytest.raises(RuntimeError, match="primary stepped down"):
+        await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    hubmap_docs = [d for d in mock_db.files.docs if d.get("submission") == "hubmap"]
+    assert hubmap_docs == [{"submission": "hubmap", "local_id": "previous-1"}]
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_count_nothing_when_the_stale_delete_fails_at_a_batch(
+    mock_db, mocker, monkeypatch, caplog
+):
+    """Test a batch whose stale delete fails is not counted as ingested.
+
+    Every real HuBMAP sync reaches its first delete at a full batch rather
+    than at the end of the stream, and there the batch is already out of
+    the buffer.
+
+    Given:
+        A HuBMAP document served, a batch size of two, a stream of three
+        loadable files, and a files collection whose delete raises.
+    When:
+        sync_hubmap runs.
+    Then:
+        It should raise, keep the previous document, and log that no file
+        was ingested.
+    """
+    # Arrange
+    monkeypatch.setattr(sync_module, "BATCH_SIZE", 2)
+    mock_db.files.docs.append({"submission": "hubmap", "local_id": "previous-1"})
+    mocker.patch.object(
+        mock_db.files,
+        "delete_many",
+        mocker.AsyncMock(side_effect=RuntimeError("primary stepped down")),
+    )
+    _patch_hubmap_fetches(
+        mocker,
+        _async_iter([_hubmap_file_doc(file_uuid=f"f{i}") for i in range(3)]),
+    )
+
+    # Act
+    with caplog.at_level(logging.INFO, logger="cfdb.services.sync"):
+        with pytest.raises(RuntimeError, match="primary stepped down"):
+            await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    assert mock_db.files.docs == [{"submission": "hubmap", "local_id": "previous-1"}]
+    assert "ingest complete: 0 files" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_ensure_materialized_files_indexes(
+    mock_db, mocker
+):
+    """Test the load ends by ensuring the files collection indexes.
+
+    HuBMAP writes straight into the materialized collection and never
+    runs the materializer, the only other creator of files indexes, so
+    skipping this leaves accession and submission lookups scanning.
+
+    Given:
+        A sync whose stream delivers one file document.
+    When:
+        sync_hubmap runs.
+    Then:
+        It should ensure the materialized files index specs once.
+    """
+    # Arrange
+    _patch_hubmap_fetches(mocker, _async_iter([_hubmap_file_doc()]))
+    ensure_mock = mocker.patch.object(
+        sync_module, "ensure_indexes", mocker.AsyncMock()
+    )
+
+    # Act
+    await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    ensure_mock.assert_awaited_once()
+    specs = ensure_mock.await_args.args[1]
+    assert [spec.name for spec in specs] == [
+        spec.name for spec in materialized_files_index_specs()
+    ]
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_ensure_indexes_when_the_stream_fails(
+    mock_db, mocker
+):
+    """Test a failed load still leaves its slice indexed.
+
+    A stream that dies mid-load has already committed rows; leaving
+    them unindexed would make every lookup against the partial slice a
+    full scan until the next successful sync.
+
+    Given:
+        A file stream that delivers one document and then raises.
+    When:
+        sync_hubmap runs.
+    Then:
+        The failure should propagate and the materialized files indexes
+        should still be ensured.
+    """
+    # Arrange
+    _patch_hubmap_fetches(
+        mocker,
+        _async_iter_then_raise(
+            [_hubmap_file_doc()], RuntimeError("files index reset")
+        ),
+    )
+    ensure_mock = mocker.patch.object(
+        sync_module, "ensure_indexes", mocker.AsyncMock()
+    )
+
+    # Act
+    with pytest.raises(RuntimeError, match="files index reset"):
+        await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    ensure_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_skip_a_malformed_document(
+    mock_db, mocker
+):
+    """Test one malformed upstream document costs only that document.
+
+    Given:
+        A file stream carrying a document whose donors are bare strings,
+        followed by a well-formed document.
+    When:
+        sync_hubmap runs.
+    Then:
+        It should complete, inserting only the well-formed document.
+    """
+    # Arrange
+    malformed = _hubmap_file_doc(file_uuid="bad", donors=["donor-uuid"])
+    _patch_hubmap_fetches(
+        mocker, _async_iter([malformed, _hubmap_file_doc(file_uuid="good")])
+    )
+
+    # Act
+    await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    loaded = [d["local_id"] for d in mock_db.files.docs if d["submission"] == "hubmap"]
+    assert loaded == ["good"]
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_skip_a_document_whose_core_fields_fail_validation(
+    mock_db, mocker
+):
+    """Test a document whose file fields would not validate is not stored.
+
+    The API builds the model for every document on a page, so one stored
+    document of the wrong shape would fail every page that holds it, and
+    no enrichment block can be shed to save a bad file field.
+
+    Given:
+        A file whose md5 arrives as a list where the model expects one
+        string, followed by a well-formed file.
+    When:
+        sync_hubmap runs.
+    Then:
+        Only the well-formed file should be inserted.
+    """
+    # Arrange
+    bad = _hubmap_file_doc(file_uuid="bad", md5_checksum=["a", "b"])
+    _patch_hubmap_fetches(
+        mocker, _async_iter([bad, _hubmap_file_doc(file_uuid="good")])
+    )
+
+    # Act
+    await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    loaded = [d["local_id"] for d in mock_db.files.docs if d["submission"] == "hubmap"]
+    assert loaded == ["good"]
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_shed_only_the_dataset_enrichment_that_fails(
+    mock_db, mocker, caplog
+):
+    """Test a malformed dataset field costs the dataset block, not the donors.
+
+    Given:
+        A dataset whose group_name arrives as a list where the model wants
+        one string, and a donor whose demographics are well-formed.
+    When:
+        sync_hubmap runs.
+    Then:
+        The file should be stored without its collection enrichment but
+        with its donor demographics, and only that block should be counted.
+    """
+    # Arrange
+    _patch_hubmap_fetches(
+        mocker,
+        _async_iter([_hubmap_file_doc()]),
+        dataset_metadata={
+            "ds-uuid-1": {
+                "processing": "processed",
+                "group_name": ["TMC A", "TMC B"],
+                "donors": {"donor-1": {"sex": ["Female"], "age_value": [60.0]}},
+            }
+        },
+    )
+
+    # Act
+    with caplog.at_level(logging.WARNING, logger="cfdb.services.sync"):
+        await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    doc = next(d for d in mock_db.files.docs if d["submission"] == "hubmap")
+    collection = doc["collections"][0]
+    assert "extra" not in collection
+    assert collection["subjects"][0]["extra"]["hubmap"]["sex"] == "Female"
+    assert "{'collection_extra': 1}" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_shed_donor_demographics_that_fail_validation(
+    mock_db, mocker, caplog
+):
+    """Test a donor field of the wrong shape costs the demographics, not the file.
+
+    The donor lookup is shared, so dropping the whole document would drop
+    every file of every dataset naming that donor.
+
+    Given:
+        A dataset whose donor reports two races -- which the transform
+        stores as a list where the model expects one string -- referenced
+        by one file, followed by a file whose dataset is well-formed.
+    When:
+        sync_hubmap runs.
+    Then:
+        Both files should be stored, the first without its subject's
+        demographics, and the log should report the shed block.
+    """
+    # Arrange
+    dataset_metadata = {
+        "ds-bad": {
+            "processing": "processed",
+            "donors": {"donor-2": {"race": ["White", "Asian"]}},
+        },
+        "ds-uuid-1": {"processing": "processed"},
+    }
+    bad = _hubmap_file_doc(
+        file_uuid="bad",
+        dataset_uuid="ds-bad",
+        donors=[{"entity_type": "Donor", "uuid": "donor-2"}],
+    )
+    _patch_hubmap_fetches(
+        mocker,
+        _async_iter([bad, _hubmap_file_doc(file_uuid="good")]),
+        dataset_metadata=dataset_metadata,
+    )
+
+    # Act
+    with caplog.at_level(logging.WARNING, logger="cfdb.services.sync"):
+        await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    loaded = {
+        d["local_id"]: d for d in mock_db.files.docs if d["submission"] == "hubmap"
+    }
+    assert set(loaded) == {"bad", "good"}
+    assert "extra" not in loaded["bad"]["collections"][0]["subjects"][0]
+    assert "{'subject_extra': 1}" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_count_both_blocks_when_both_fail(
+    mock_db, mocker, caplog
+):
+    """Test a document needing both blocks shed counts both.
+
+    Given:
+        A dataset whose group_name is a list and whose donor reports two
+        races, so neither block validates.
+    When:
+        sync_hubmap runs.
+    Then:
+        The file should be stored with both blocks shed and both counted.
+    """
+    # Arrange
+    _patch_hubmap_fetches(
+        mocker,
+        _async_iter([_hubmap_file_doc()]),
+        dataset_metadata={
+            "ds-uuid-1": {
+                "processing": "processed",
+                "group_name": ["TMC A", "TMC B"],
+                "donors": {"donor-1": {"race": ["White", "Asian"]}},
+            }
+        },
+    )
+
+    # Act
+    with caplog.at_level(logging.WARNING, logger="cfdb.services.sync"):
+        await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    doc = next(d for d in mock_db.files.docs if d["submission"] == "hubmap")
+    collection = doc["collections"][0]
+    assert "extra" not in collection
+    assert "extra" not in collection["subjects"][0]
+    assert "{'subject_extra': 1, 'collection_extra': 1}" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_tally_only_documents_that_validate(
+    mock_db, mocker, caplog
+):
+    """Test a rejected document is not counted in the loaded distribution.
+
+    Given:
+        A file whose core fields fail validation and a well-formed file,
+        both with the .h5ad extension.
+    When:
+        sync_hubmap runs.
+    Then:
+        The extension distribution should count one .h5ad file.
+    """
+    # Arrange
+    bad = _hubmap_file_doc(file_uuid="bad", md5_checksum=["a", "b"])
+    _patch_hubmap_fetches(
+        mocker, _async_iter([bad, _hubmap_file_doc(file_uuid="good")])
+    )
+
+    # Act
+    with caplog.at_level(logging.INFO, logger="cfdb.services.sync"):
+        await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    assert "extension distribution: {'.h5ad': 1}" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_warn_about_each_gap_in_what_it_loads(
+    mock_db, mocker, caplog
+):
+    """Test the summary turns each per-file gap into a sync-log warning.
+
+    The supplement promises the shortfalls are visible in the sync log;
+    the transform's counters alone are not.
+
+    Given:
+        A stream carrying a file at the index's size ceiling, one with no
+        md5, one with no size or sha256, one with an unmapped organ code,
+        one with no file_uuid, and one malformed, all naming a donor the
+        dataset index does not hold.
+    When:
+        sync_hubmap runs to completion.
+    Then:
+        It should warn once for each gap.
+    """
+    # Arrange
+    no_md5 = _hubmap_file_doc(file_uuid="no-md5")
+    del no_md5["md5_checksum"]
+    no_size_or_sha = _hubmap_file_doc(file_uuid="no-size")
+    del no_size_or_sha["size"], no_size_or_sha["sha256_checksum"]
+    no_uuid = _hubmap_file_doc()
+    del no_uuid["file_uuid"]
+    _patch_hubmap_fetches(
+        mocker,
+        _async_iter(
+            [
+                _hubmap_file_doc(file_uuid="capped", size=2**31 - 1),
+                no_md5,
+                no_size_or_sha,
+                _hubmap_file_doc(
+                    file_uuid="unmapped",
+                    organs=[{"code": "ZZ", "label": "Nowhere", "uuid": "org-z"}],
+                ),
+                no_uuid,
+                _hubmap_file_doc(file_uuid="malformed", donors=["donor-uuid"]),
+            ]
+        ),
+    )
+
+    # Act
+    with caplog.at_level(logging.WARNING, logger="cfdb.services.sync"):
+        await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    assert "1 files carry the index's 32-bit size ceiling" in caplog.text
+    assert "integrity fields {'md5': 1, 'size': 1, 'sha256': 1}" in caplog.text
+    assert "no UBERON mapping {'ZZ': 1}" in caplog.text
+    assert "skipped 1 documents missing file_uuid" in caplog.text
+    assert "skipped 1 documents that failed to transform" in caplog.text
+    assert "donor occurrences are absent from the dataset index" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_tally_nothing_a_dying_stream_drops(
+    mock_db, mocker, caplog
+):
+    """Test rows dropped before the first batch commits are not tallied.
+
+    The summary is logged on the failure path as the explanation of where
+    the rows went, so it must agree with what the collection holds.
+
+    Given:
+        A files collection holding a HuBMAP document, and a stream that
+        yields one loadable file lacking its md5 and then dies before a
+        batch fills.
+    When:
+        sync_hubmap runs.
+    Then:
+        It should raise, keep the previous document, log an empty
+        extension distribution, and report no missing integrity field.
+    """
+    # Arrange
+    mock_db.files.docs.append({"submission": "hubmap", "local_id": "previous-1"})
+    unchecked = _hubmap_file_doc()
+    del unchecked["md5_checksum"]
+    _patch_hubmap_fetches(
+        mocker,
+        _async_iter_then_raise([unchecked], RuntimeError("files index died")),
+    )
+
+    # Act
+    with caplog.at_level(logging.INFO, logger="cfdb.services.sync"):
+        with pytest.raises(RuntimeError, match="files index died"):
+            await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    assert mock_db.files.docs == [{"submission": "hubmap", "local_id": "previous-1"}]
+    assert "extension distribution: {}" in caplog.text
+    assert "missing upstream integrity fields" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_sync_hubmap_should_tally_nothing_for_a_batch_that_fails_to_insert(
+    mock_db, mocker, caplog
+):
+    """Test a batch whose insert raises is not tallied.
+
+    Given:
+        A stream yielding one loadable file, and a files collection whose
+        first insert raises.
+    When:
+        sync_hubmap runs.
+    Then:
+        It should raise and log an empty extension distribution.
+    """
+    # Arrange
+    _patch_hubmap_fetches(mocker, _async_iter([_hubmap_file_doc()]))
+    _fail_insert_on_call(mock_db.files, 1, RuntimeError("insert refused"))
+
+    # Act
+    with caplog.at_level(logging.INFO, logger="cfdb.services.sync"):
+        with pytest.raises(RuntimeError, match="insert refused"):
+            await sync_hubmap(SyncTask(id="t1", dcc_names=["hubmap"]))
+
+    # Assert
+    assert "extension distribution: {}" in caplog.text
 
 
 # ---------------------------------------------------------------------------
