@@ -59,6 +59,13 @@ FILE_FORMAT_TO_EDAM = {
     "pdf": {"id": "format:3508", "name": "PDF"},
     "png": {"id": "format:3603", "name": "PNG"},
     "jpg": {"id": "format:3579", "name": "JPG"},
+    "jpeg": {"id": "format:3579", "name": "JPG"},
+    # Microscopy images. "ome.tif" is a compound key: OME-TIFF is a TIFF
+    # carrying OME-XML metadata, and EDAM names it separately (format:3727).
+    "tif": {"id": "format:3591", "name": "TIFF"},
+    "tiff": {"id": "format:3591", "name": "TIFF"},
+    "ome.tif": {"id": "format:3727", "name": "OME-TIFF"},
+    "ome.tiff": {"id": "format:3727", "name": "OME-TIFF"},
     "hic": {"id": "format:3590", "name": "HDF5"},  # .hic files are HDF5-based
     "pairs": {"id": "format:2330", "name": "Plain text"},  # 4DN pairs format
     "cool": {"id": "format:3590", "name": "HDF5"},  # cooler format is HDF5-based
@@ -85,6 +92,29 @@ FILE_FORMAT_TO_EDAM = {
     "csfasta": {"id": "format:1929", "name": "FASTA"},  # color-space FASTA (SOLiD)
     "csqual": {"id": "format:2330", "name": "Plain text"},  # color-space quality scores
     "h5ad": {"id": "format:3590", "name": "HDF5"},  # AnnData HDF5 format
+    "h5mu": {"id": "format:3590", "name": "HDF5"},  # MuData HDF5 format
+    "h5": {"id": "format:3590", "name": "HDF5"},
+    "snap": {"id": "format:3590", "name": "HDF5"},  # SnapATAC cell matrix, HDF5-based
+    "mtx": {"id": "format:3916", "name": "MTX"},  # Matrix Market exchange
+    "sf": {"id": "format:3475", "name": "TSV"},  # salmon quant.sf, tab-separated
+    # EDAM has neither an Arrow nor a Parquet term (OLS4 returns nothing for
+    # either), and aliasing columnar binaries onto a text or HDF5 term would
+    # misdescribe them to every consumer that trusts the id, so the tokens
+    # are minted — same reasoning as "bedpe" above.
+    "arrow": {"id": f"{MINTED_FORMAT_PREFIX}arrow", "name": "Arrow"},
+    "parquet": {"id": f"{MINTED_FORMAT_PREFIX}parquet", "name": "Parquet"},
+    # Vendor whole-slide and microscope formats. EDAM has a term for none of
+    # them (OLS4 returns nothing for CZI, SVS, NDPI, SCN, VSI, ETS or
+    # QPTIFF). Several are TIFF containers underneath, but a client choosing
+    # a reader needs the vendor layout, so they are minted rather than
+    # aliased onto TIFF.
+    "qptiff": {"id": f"{MINTED_FORMAT_PREFIX}qptiff", "name": "QPTIFF"},
+    "svs": {"id": f"{MINTED_FORMAT_PREFIX}svs", "name": "Aperio SVS"},
+    "ndpi": {"id": f"{MINTED_FORMAT_PREFIX}ndpi", "name": "Hamamatsu NDPI"},
+    "scn": {"id": f"{MINTED_FORMAT_PREFIX}scn", "name": "Leica SCN"},
+    "czi": {"id": f"{MINTED_FORMAT_PREFIX}czi", "name": "Zeiss CZI"},
+    "vsi": {"id": f"{MINTED_FORMAT_PREFIX}vsi", "name": "Olympus VSI"},
+    "ets": {"id": f"{MINTED_FORMAT_PREFIX}ets", "name": "Olympus ETS"},
 }
 
 # ENCODE output_type to EDAM data CV terms

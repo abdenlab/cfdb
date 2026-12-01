@@ -579,7 +579,7 @@ Anatomy, FileFormat, DataType, and AssayType share an identical schema: `id` (st
 | AssayType | OBI (Ontology for Biomedical Investigations) |
 | NcbiTaxonomy | NCBI Taxonomy Database |
 
-Every `id` above resolves in its source ontology except the minted `FileFormat` tokens. EDAM has no term for a few formats cfdb ingests — `bedpe` and `bigInteract` at present — and aliasing them onto the nearest EDAM term would make each indistinguishable from the format it was aliased to, so a `cfdb:` token is minted instead. A client resolving `file_format.id` against EDAM should skip ids carrying that prefix rather than treat them as resolvable.
+Every `id` above resolves in its source ontology except the minted `FileFormat` tokens. EDAM has no term for a few formats cfdb recognizes — `bedpe`, `bigInteract`, `arrow`, `parquet`, and the vendor microscopy formats `qptiff`, `svs`, `ndpi`, `scn`, `czi`, `vsi` and `ets` at present — and aliasing them onto the nearest EDAM term would make each indistinguishable from the format it was aliased to, so a `cfdb:` token is minted instead. A client resolving `file_format.id` against EDAM should skip ids carrying that prefix rather than treat them as resolvable.
 
 #### Subject
 

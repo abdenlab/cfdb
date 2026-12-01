@@ -649,8 +649,10 @@ class FileFormat(BaseModel):
     Describes the digital format of C2M2 files.
 
     Most ids are EDAM CV ``format:`` terms and resolve at edamontology.org.
-    A few formats EDAM does not cover -- ``bedpe`` and ``bigInteract`` at
-    the time of writing -- carry a token minted here instead, prefixed
+    A few formats EDAM does not cover -- the entries of
+    :data:`cfdb.services.ontology_mappings.FILE_FORMAT_TO_EDAM` whose ids
+    carry the prefix, among them ``bedpe``, ``bigInteract`` and the vendor
+    microscopy formats -- carry a token minted here instead, prefixed
     ``cfdb:`` (:data:`cfdb.services.ontology_mappings.MINTED_FORMAT_PREFIX`,
     the stable discriminator to test against). Those ids resolve nowhere:
     aliasing such a format onto the nearest EDAM term would make it
