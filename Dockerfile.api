@@ -57,9 +57,15 @@ ARG RDS_BUNDLE_SHA256=90a6f1a7978a1b1b096dca6c57511ca48d3b8cf052f8e704baf358f34e
 # against the hash pinned in the ARG above so a MITM or silent tip
 # change cannot substitute an unexpected binary that then executes on
 # attacker-supplied bigBed bytes via the workflow shell pipelines.
+#
+# ``apt-get upgrade`` pulls bookworm-security fixes the pinned base has
+# not picked up yet. The python image is rebuilt on its own schedule, so a
+# digest bump alone can lag Debian by weeks, and the worker image scan
+# (trivy, HIGH/CRITICAL, fixed only) fails the deploy until it catches up.
 RUN find /etc/apt -type f \( -name '*.sources' -o -name 'sources.list' \) \
         -exec sed -i 's|http://deb.debian.org|https://deb.debian.org|g' {} + \
     && apt-get update \
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends \
         curl \
         git \
