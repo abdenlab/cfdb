@@ -12,6 +12,7 @@ from cfdb.api.gql.inputs import (
     EnrichedEncodeCollectionInput,
     EnrichedEncodeFileInput,
     EnrichedFileInput,
+    EnrichedHubmapCollectionInput,
     FileMetadataInput,
     to_dict,
     to_query,
@@ -459,6 +460,46 @@ def test_to_query_should_reach_the_dataset_level_encode_fields(field, path):
                 extra=[
                     EnrichedCollectionInput(
                         encode=[EnrichedEncodeCollectionInput(**{field: ["v"]})]
+                    )
+                ]
+            )
+        ]
+    )
+
+    # Act
+    query = to_query(to_dict(payload))
+
+    # Assert
+    assert query == {path: "v"}
+
+
+@pytest.mark.parametrize(
+    "field, path",
+    [
+        ("pipeline", "collections.extra.hubmap.pipeline"),
+        ("processing", "collections.extra.hubmap.processing"),
+        ("group_name", "collections.extra.hubmap.group_name"),
+        ("dataset_status", "collections.extra.hubmap.dataset_status"),
+    ],
+)
+def test_to_query_should_reach_the_dataset_level_hubmap_fields(field, path):
+    """Test a HuBMAP dataset filter flattens to the path the loader writes.
+
+    Given:
+        A FileMetadataInput naming one of the HuBMAP dataset fields inside
+        a nested CollectionInput.
+    When:
+        The input is converted with to_dict and then to_query.
+    Then:
+        It should produce a predicate on the dotted path the loader writes.
+    """
+    # Arrange
+    payload = FileMetadataInput(
+        collections=[
+            CollectionInput(
+                extra=[
+                    EnrichedCollectionInput(
+                        hubmap=[EnrichedHubmapCollectionInput(**{field: ["v"]})]
                     )
                 ]
             )

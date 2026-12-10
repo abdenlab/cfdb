@@ -215,6 +215,7 @@ class EnrichedHubmapCollection(BaseModel):
     visualization: Optional[bool] = None
     vitessce_hints: Optional[List[str]] = None
     metadata: Optional[dict] = None
+    dataset_status: Optional[str] = None
 
 
 class EnrichedHubmapSubject(BaseModel):
@@ -505,15 +506,16 @@ class FileMetadataModel(BaseModel):
             comparison to RAS user-level access control metadata.
 
         access_url:
-            A DRS URI or publicly accessible DRS-compatible URL.
+            A DRS URI (4DN) or a directly fetchable HTTPS URL (ENCODE
+            downloads, HuBMAP assets).
 
         status:
-            HuBMAP dataset status (e.g., "Published", "QA") cached from HuBMAP
-            Search API.
+            HuBMAP dataset status (e.g., "Published", "QA") from the parent
+            dataset in the HuBMAP files search index.
 
         data_access_level:
-            HuBMAP data access level ("public", "consortium", "protected") cached
-            from HuBMAP Search API.
+            HuBMAP data access level ("public", "consortium", "protected")
+            from the HuBMAP files search index.
 
         extra:
             DCC-specific file metadata. See EnrichedFile for available fields.
@@ -649,8 +651,10 @@ class FileFormat(BaseModel):
     Describes the digital format of C2M2 files.
 
     Most ids are EDAM CV ``format:`` terms and resolve at edamontology.org.
-    A few formats EDAM does not cover -- ``bedpe`` and ``bigInteract`` at
-    the time of writing -- carry a token minted here instead, prefixed
+    A few formats EDAM does not cover -- the entries of
+    :data:`cfdb.services.ontology_mappings.FILE_FORMAT_TO_EDAM` whose ids
+    carry the prefix, among them ``bedpe``, ``bigInteract`` and the vendor
+    microscopy formats -- carry a token minted here instead, prefixed
     ``cfdb:`` (:data:`cfdb.services.ontology_mappings.MINTED_FORMAT_PREFIX`,
     the stable discriminator to test against). Those ids resolve nowhere:
     aliasing such a format onto the nearest EDAM term would make it

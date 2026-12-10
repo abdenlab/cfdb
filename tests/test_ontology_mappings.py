@@ -1,4 +1,4 @@
-"""Tests for ENCODE file format mapping in ontology_mappings."""
+"""Tests for the ontology mapping tables and lookups."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from hypothesis import strategies as st
 
 from cfdb.services.ontology_mappings import (
     FILE_FORMAT_TO_EDAM,
+    HUBMAP_ORGAN_TO_UBERON,
     MINTED_FORMAT_PREFIX,
     get_data_type,
     get_file_format,
@@ -260,6 +261,77 @@ def test_get_file_format_should_derive_a_minted_id_from_its_key(entry):
     assert term["id"] == f"{MINTED_FORMAT_PREFIX}{key}"
 
 
+#: The formats the README documents as minted. Spelled out rather than derived
+#: from the table, so an unintended mint -- or a dropped one -- fails here
+#: instead of matching whatever the table happens to hold.
+DOCUMENTED_MINTS = {
+    "bedpe",
+    "biginteract",
+    "arrow",
+    "parquet",
+    "qptiff",
+    "svs",
+    "ndpi",
+    "scn",
+    "czi",
+    "vsi",
+    "ets",
+}
+
+
+def test_get_file_format_should_mint_exactly_the_documented_formats():
+    """Test the minted formats are the ones the README lists.
+
+    Given:
+        Every key in the format table.
+    When:
+        get_file_format is called with each.
+    Then:
+        The keys answered with a minted id should be exactly the
+        documented set.
+    """
+    # Act
+    minted = {
+        key
+        for key in FILE_FORMAT_TO_EDAM
+        if get_file_format(key)["id"].startswith(MINTED_FORMAT_PREFIX)
+    }
+
+    # Assert
+    assert minted == DOCUMENTED_MINTS
+
+
+@pytest.mark.parametrize(
+    ("key", "expected_id"),
+    [
+        ("h5mu", "format:3590"),
+        ("h5", "format:3590"),
+        ("snap", "format:3590"),
+        ("mtx", "format:3916"),
+        ("sf", "format:3475"),
+        ("tif", "format:3591"),
+        ("tiff", "format:3591"),
+        ("ome.tif", "format:3727"),
+        ("ome.tiff", "format:3727"),
+        ("png", "format:3603"),
+        ("jpg", "format:3579"),
+    ],
+)
+def test_get_file_format_should_map_the_hubmap_formats_to_edam_terms(
+    key, expected_id
+):
+    """Test each format the HuBMAP allowlist relies on keeps its EDAM term.
+
+    Given:
+        A format key the HuBMAP loader derives from a filename.
+    When:
+        get_file_format is called with it.
+    Then:
+        It should return the EDAM term the format was mapped to.
+    """
+    # Act & assert
+    assert get_file_format(key)["id"] == expected_id
+
 @settings(max_examples=len(FILE_FORMAT_TO_EDAM))
 @given(entry=st.sampled_from(sorted(FILE_FORMAT_TO_EDAM.items())))
 def test_get_file_format_should_return_only_edam_or_minted_ids(entry):
@@ -443,3 +515,83 @@ def test_get_file_format_return_type_invariant(format_string):
         assert isinstance(result, dict)
         assert "id" in result
         assert "name" in result
+
+
+def test_hubmap_organ_to_uberon_should_hold_only_uberon_terms():
+    """Test every HuBMAP organ code maps to a UBERON id with a label.
+
+    The data model promises UBERON anatomy ids, and UBKG's organ_uberon
+    carries FMA ids for some codes, so the table is where that promise is
+    kept.
+
+    Given:
+        The checked-in HuBMAP organ table.
+    When:
+        Its entries are inspected.
+    Then:
+        Every id should be a UBERON CURIE and every name a non-empty,
+        lower-case UBERON label.
+    """
+    # Act
+    entries = list(HUBMAP_ORGAN_TO_UBERON.values())
+
+    # Assert
+    assert entries
+    assert all(entry["id"].startswith("UBERON:") for entry in entries)
+    assert all(entry["name"] and entry["name"] == entry["name"].lower() for entry in entries)
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "parent"),
+    [
+        ("LN", "RN", "UBERON:0001465"),
+        ("ML", "MR", "UBERON:0001911"),
+        ("LT", "RT", "UBERON:0002372"),
+    ],
+)
+def test_hubmap_organ_to_uberon_should_map_fma_only_lateral_organs_to_their_parent(
+    left, right, parent
+):
+    """Test the organs UBKG gives only FMA ids land on their UBERON parent.
+
+    Given:
+        A left/right organ pair whose UBKG entries carry FMA ids.
+    When:
+        Both codes are looked up in the table.
+    Then:
+        Both should map to the side-neutral UBERON parent.
+    """
+    # Act
+    ids = {HUBMAP_ORGAN_TO_UBERON[left]["id"], HUBMAP_ORGAN_TO_UBERON[right]["id"]}
+
+    # Assert
+    assert ids == {parent}
+
+
+@pytest.mark.parametrize(
+    ("code", "uberon_id", "name"),
+    [
+        ("MB", "UBERON:0002205", "manubrium of sternum"),
+        ("PR", "UBERON:0002367", "prostate gland"),
+    ],
+)
+def test_hubmap_organ_to_uberon_should_correct_ubkg_where_its_term_is_wrong(
+    code, uberon_id, name
+):
+    """Test the codes whose UBKG term names the wrong anatomy are corrected.
+
+    UBKG maps the manubrium to a teleost term and the prostate to the whole
+    male reproductive system; the table holds the human organ instead.
+
+    Given:
+        An organ code whose UBKG entry names the wrong UBERON term.
+    When:
+        The code is looked up in the table.
+    Then:
+        It should map to the human organ's UBERON id and label.
+    """
+    # Act
+    term = HUBMAP_ORGAN_TO_UBERON[code]
+
+    # Assert
+    assert term == {"id": uberon_id, "name": name}
