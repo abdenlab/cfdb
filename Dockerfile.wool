@@ -70,9 +70,15 @@ ARG UCSC_BIGBEDTOBED_SHA256=11fbdeddb8790b01e9e0e61eece2baf9a9595cda1fde207c7b4c
 # (443) is allowed; the rewrite makes the build portable. The base image
 # pins the deb822-format sources at debian.sources; ca-certificates ship
 # in the base, and bookworm's apt speaks HTTPS natively.
+#
+# ``apt-get upgrade`` pulls bookworm-security fixes the pinned base has
+# not picked up yet. The python image is rebuilt on its own schedule, so a
+# digest bump alone can lag Debian by weeks, and the worker image scan
+# (trivy, HIGH/CRITICAL, fixed only) fails the deploy until it catches up.
 RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' \
         /etc/apt/sources.list.d/debian.sources \
     && apt-get update \
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends \
         curl \
         git \
